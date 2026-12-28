@@ -3,7 +3,6 @@ import numpy as np
 from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotation
 from torch import nn
 import os
-import json
 from utils.system_utils import mkdir_p
 from utils.sh_utils import RGB2SH
 from simple_knn._C import distCUDA2
@@ -16,11 +15,275 @@ import numba.cuda
 from strategies.base_gaussian_model import BaseGaussianModel
 
 
+_CHECKPOINT_OPTIMIZER_FORMAT = "clm_unified_adam_v1"
+
+
+def _clone_checkpoint_value_to_cpu(value, *, copy_cpu_tensors=True):
+    """Detach tensors, compact views, and optionally borrow compact CPU storage.
+
+    Borrowing is only safe for a synchronous save after all optimizer work has
+    finished. It avoids duplicating the two large CPU Adam moment tensors.
+    """
+    if torch.is_tensor(value):
+        value = value.detach()
+        # In particular, do not serialize a small view into the very large CLM
+        # preallocation buffer: torch.save preserves the complete backing storage.
+        if value.device.type != "cpu":
+            return value.cpu()
+        compact = (value.is_contiguous() and value.storage_offset() == 0
+                   and value.untyped_storage().nbytes() == value.numel() * value.element_size())
+        if not copy_cpu_tensors and compact:
+            return value
+        return value.clone(memory_format=torch.contiguous_format)
+    if isinstance(value, dict):
+        return {
+            key: _clone_checkpoint_value_to_cpu(item, copy_cpu_tensors=copy_cpu_tensors)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_clone_checkpoint_value_to_cpu(item, copy_cpu_tensors=copy_cpu_tensors) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_checkpoint_value_to_cpu(item, copy_cpu_tensors=copy_cpu_tensors) for item in value)
+    return value
+
+
 class GaussianModelCLMOffload(BaseGaussianModel):
     """Gaussian model for xyzosr offload mode - xyz/opacity/scaling/rotation on GPU, features in CPU pinned memory"""
 
     def _get_device(self):
         return "cuda"
+
+    @torch.no_grad()
+    def capture(self, *, copy_cpu_tensors=True):
+        """Capture CLM state; synchronous disk saves may borrow CPU Adam storage."""
+        def capture_value(value):
+            return _clone_checkpoint_value_to_cpu(value, copy_cpu_tensors=copy_cpu_tensors)
+
+        optimizer_state = None
+        if self.optimizer is not None:
+            optimizer_state = capture_value(
+                {
+                    "format": _CHECKPOINT_OPTIMIZER_FORMAT,
+                    "gpu_adam": self.optimizer.gpu_adam.state_dict(),
+                    "cpu_adam": self.optimizer.cpu_adam.state_dict(),
+                    # FusedCPUAdam keeps the per-column rates outside its
+                    # ordinary Optimizer state_dict.
+                    "columns_lr": self.optimizer.cpu_adam.columns_lr,
+                    "reference_densification_stats": {
+                        "format_version": 1,
+                        "enabled": bool(
+                            getattr(
+                                self.args,
+                                "flat_reference_densification_statistics",
+                                False,
+                            )
+                        ),
+                        "opacity_accum": self.opacity_accum,
+                        "opacity_denom": self.opacity_denom,
+                    },
+                }
+            )
+
+        return (
+            self.active_sh_degree,
+            capture_value(self._xyz),
+            capture_value(self._features_dc),
+            capture_value(self._features_rest),
+            capture_value(self._scaling),
+            capture_value(self._rotation),
+            capture_value(self._opacity),
+            capture_value(self.max_radii2D),
+            capture_value(self.xyz_gradient_accum),
+            capture_value(self.denom),
+            optimizer_state,
+            self.spatial_lr_scale,
+        )
+
+    @torch.no_grad()
+    def restore(self, model_args, training_args):
+        """Restore CLM parameters and both halves of UnifiedAdam."""
+        if not isinstance(model_args, (tuple, list)) or len(model_args) != 12:
+            raise ValueError(
+                "Invalid CLM checkpoint: expected the 12-field Gaussian checkpoint tuple"
+            )
+
+        (
+            active_sh_degree,
+            xyz,
+            features_dc,
+            features_rest,
+            scaling,
+            rotation,
+            opacity,
+            max_radii2D,
+            xyz_gradient_accum,
+            denom,
+            optimizer_state,
+            spatial_lr_scale,
+        ) = model_args
+
+        point_count = int(xyz.shape[0])
+        tensors_by_name = {
+            "features_dc": features_dc,
+            "features_rest": features_rest,
+            "scaling": scaling,
+            "rotation": rotation,
+            "opacity": opacity,
+            "max_radii2D": max_radii2D,
+            "xyz_gradient_accum": xyz_gradient_accum,
+            "denom": denom,
+        }
+        for name, tensor in tensors_by_name.items():
+            if int(tensor.shape[0]) != point_count:
+                raise ValueError(
+                    f"Invalid CLM checkpoint: {name} has {tensor.shape[0]} rows, "
+                    f"expected {point_count}"
+                )
+
+        if (
+            self.parameters_buffer.ndim != 2
+            or self.parameters_buffer.shape[0] < point_count
+        ):
+            capacity = (
+                int(self.parameters_buffer.shape[0])
+                if self.parameters_buffer.ndim == 2
+                else 0
+            )
+            raise RuntimeError(
+                "CLM checkpoint contains "
+                f"{point_count:,} Gaussians, but prealloc_capacity is only "
+                f"{capacity:,}. Restart with --prealloc_capacity at least {point_count}."
+            )
+
+        features_dc = features_dc.reshape(point_count, -1)
+        features_rest = features_rest.reshape(point_count, -1)
+        feature_dims = [int(features_dc.shape[1]), int(features_rest.shape[1])]
+        if feature_dims != [3, 45]:
+            raise ValueError(
+                "Invalid CLM checkpoint: expected feature dimensions [3, 45], "
+                f"got {feature_dims}"
+            )
+
+        # Reuse the buffers allocated while Scene was initialized. Allocating a
+        # second pair would transiently duplicate tens of GiB of pinned memory.
+        self.parameters_buffer[:point_count, :3].copy_(features_dc)
+        self.parameters_buffer[:point_count, 3:48].copy_(features_rest)
+        self._parameters = nn.Parameter(
+            self.parameters_buffer[:point_count].requires_grad_(True)
+        )
+        self._features_dc, self._features_rest = torch.split(
+            self._parameters, feature_dims, dim=1
+        )
+
+        def cuda_parameter(tensor):
+            return nn.Parameter(
+                tensor.detach().to(device=self.device, dtype=torch.float32)
+                .contiguous()
+                .requires_grad_(True)
+            )
+
+        self._xyz = cuda_parameter(xyz)
+        self._scaling = cuda_parameter(scaling)
+        self._rotation = cuda_parameter(rotation)
+        self._opacity = cuda_parameter(opacity)
+        self.active_sh_degree = int(active_sh_degree)
+        self.spatial_lr_scale = float(spatial_lr_scale)
+        self.param_dims = torch.tensor(
+            feature_dims, dtype=torch.int, device=self.device
+        )
+        self.sum_visible_count_in_one_batch = torch.zeros(
+            point_count, dtype=torch.float32, device=self.device
+        )
+
+        # Rebuild the optimizers against the newly created Parameter objects
+        # before loading their state dictionaries.
+        self.training_setup(training_args)
+        self.max_radii2D = max_radii2D.detach().to(self.device).contiguous()
+        self.xyz_gradient_accum = (
+            xyz_gradient_accum.detach().to(self.device).contiguous()
+        )
+        self.denom = denom.detach().to(self.device).contiguous()
+
+        saved_reference_stats = (
+            optimizer_state.get("reference_densification_stats")
+            if isinstance(optimizer_state, dict)
+            else None
+        )
+        saved_reference_stats_enabled = (
+            isinstance(saved_reference_stats, dict)
+            and saved_reference_stats.get("format_version") == 1
+            and saved_reference_stats.get("enabled") is True
+        )
+        current_reference_stats_enabled = bool(
+            getattr(self.args, "flat_reference_densification_statistics", False)
+        )
+        future_topology_events = (
+            not bool(
+                getattr(self.args, "disable_auto_densification", False)
+            )
+            and int(getattr(self.args, "start_iteration", 1))
+            <= int(getattr(training_args, "densify_until_iter", -1))
+        )
+        if (
+            saved_reference_stats_enabled != current_reference_stats_enabled
+            and future_topology_events
+        ):
+            raise ValueError(
+                "CLM checkpoint reference densification-statistics mode does "
+                "not match the current run while future topology events "
+                "remain. Resume with the checkpoint's original mode or "
+                "restart from iteration 1."
+            )
+        if saved_reference_stats_enabled and current_reference_stats_enabled:
+            for name in ("opacity_accum", "opacity_denom"):
+                value = saved_reference_stats.get(name)
+                if not torch.is_tensor(value) or tuple(value.shape) != (
+                    point_count,
+                    1,
+                ):
+                    raise ValueError(
+                        "Invalid CLM checkpoint reference densification "
+                        f"statistic {name!r}; expected [{point_count}, 1]."
+                    )
+                setattr(
+                    self,
+                    name,
+                    value.detach().to(self.device).contiguous(),
+                )
+
+        if optimizer_state is None:
+            return
+        if not isinstance(optimizer_state, dict):
+            raise ValueError(
+                "Invalid CLM checkpoint: UnifiedAdam state must be a dictionary"
+            )
+        if optimizer_state.get("format") != _CHECKPOINT_OPTIMIZER_FORMAT:
+            raise ValueError(
+                "Invalid CLM checkpoint: unsupported UnifiedAdam state format "
+                f"{optimizer_state.get('format')!r}"
+            )
+
+        self.optimizer.gpu_adam.load_state_dict(optimizer_state["gpu_adam"])
+        self.optimizer.cpu_adam.load_state_dict(optimizer_state["cpu_adam"])
+        saved_columns_lr = optimizer_state["columns_lr"].to(
+            dtype=self.optimizer.cpu_adam.columns_lr.dtype,
+            device=self.optimizer.cpu_adam.columns_lr.device,
+        )
+        if saved_columns_lr.shape != self.optimizer.cpu_adam.columns_lr.shape:
+            raise ValueError(
+                "Invalid CLM checkpoint: columns_lr shape changed from "
+                f"{tuple(saved_columns_lr.shape)} to "
+                f"{tuple(self.optimizer.cpu_adam.columns_lr.shape)}"
+            )
+        self.optimizer.cpu_adam.columns_lr.copy_(saved_columns_lr)
+        self.optimizer.columns_lr = self.optimizer.cpu_adam.columns_lr
+        self.optimizer.param_groups = (
+            self.optimizer.gpu_adam.param_groups
+            + self.optimizer.cpu_adam.param_groups
+        )
+        self.optimizer.state = (
+            self.optimizer.gpu_adam.state | self.optimizer.cpu_adam.state
+        )
 
     def create_from_pcd(
         self,
@@ -41,12 +304,9 @@ class GaussianModelCLMOffload(BaseGaussianModel):
             parameters_grad_buffer_array = numba.cuda.pinned_array(
                 (self.args.prealloc_capacity, 48), dtype=np.float32
             )
+            parameters_grad_buffer_array.fill(0)
             self.parameters_grad_buffer = torch.from_numpy(parameters_grad_buffer_array)
             assert self.parameters_grad_buffer.is_pinned()
-            # pinned_array has empty semantics. Dense Adam reads invisible rows
-            # before the GPU writes any gradients. Initialize the whole capacity,
-            # including rows that become active after future densification.
-            self.parameters_grad_buffer.zero_()
 
         fused_point_cloud = torch.tensor(np.asarray(pcd.points)).float().to("cuda")
         fused_point_cloud = fused_point_cloud.contiguous()
@@ -130,6 +390,12 @@ class GaussianModelCLMOffload(BaseGaussianModel):
             (self.get_xyz.shape[0], 1), device=self.device
         )
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device=self.device)
+        self.opacity_accum = torch.zeros(
+            (self.get_xyz.shape[0], 1), device=self.device
+        )
+        self.opacity_denom = torch.zeros(
+            (self.get_xyz.shape[0], 1), device=self.device
+        )
 
         args = utils.get_args()
         log_file = utils.get_log_file()
@@ -200,7 +466,7 @@ class GaussianModelCLMOffload(BaseGaussianModel):
                         + str(param_group["betas"])
                         + "\n"
                     )
-            elif training_args.lr_scale_mode == "accumu":
+            elif training_args.lr_scale_mode in ("accumu", "batch_mean"):
                 lr_scale = 1
             else:
                 assert (
@@ -227,16 +493,62 @@ class GaussianModelCLMOffload(BaseGaussianModel):
             lr_delay_mult=training_args.position_lr_delay_mult,
             max_steps=training_args.position_lr_max_steps,
         )
+        self.xyz_second_stage_scheduler_args = None
+        second_stage_start = getattr(
+            training_args, "position_lr_second_stage_start", -1
+        )
+        if second_stage_start >= 0:
+            self.xyz_second_stage_scheduler_args = get_expon_lr_func(
+                lr_init=getattr(training_args, "position_lr_second_stage_init", 0.000064)
+                * self.spatial_lr_scale
+                * lr_scale
+                * args.lr_scale_pos_and_scale,
+                lr_final=getattr(training_args, "position_lr_second_stage_final", 0.00000064)
+                * self.spatial_lr_scale
+                * lr_scale
+                * args.lr_scale_pos_and_scale,
+                max_steps=getattr(
+                    training_args, "position_lr_second_stage_max_steps", 30_000
+                ),
+            )
+        self.position_lr_second_stage_start = second_stage_start
+        self.scaling_lr_second_stage = getattr(
+            training_args, "scaling_lr_second_stage", -1.0
+        )
+        if self.scaling_lr_second_stage > 0:
+            self.scaling_lr_second_stage *= (
+                lr_scale * args.lr_scale_pos_and_scale
+            )
+        self.optimizer_lr_scale = lr_scale
 
         utils.check_initial_gpu_memory_usage("after training_setup")
 
     def update_learning_rate(self, iteration):
         """Learning rate scheduling per step"""
+        second_stage = (
+            self.xyz_second_stage_scheduler_args is not None
+            and iteration >= self.position_lr_second_stage_start
+        )
         for param_group in self.optimizer.param_groups:
             if param_group["name"] == "xyz":
-                lr = self.xyz_scheduler_args(iteration)
+                if second_stage:
+                    lr = self.xyz_second_stage_scheduler_args(
+                        iteration - self.position_lr_second_stage_start
+                    )
+                else:
+                    lr = self.xyz_scheduler_args(iteration)
                 param_group["lr"] = lr
-                return lr
+            elif (
+                second_stage
+                and param_group["name"] == "scaling"
+                and self.scaling_lr_second_stage > 0
+            ):
+                param_group["lr"] = self.scaling_lr_second_stage
+        return next(
+            group["lr"]
+            for group in self.optimizer.param_groups
+            if group["name"] == "xyz"
+        )
 
     def save_tensors(self, parent_path):
         mkdir_p(parent_path)
@@ -245,15 +557,7 @@ class GaussianModelCLMOffload(BaseGaussianModel):
         torch.save(self._opacity, os.path.join(parent_path, "opacity.pt"))
         torch.save(self._scaling, os.path.join(parent_path, "scaling.pt"))
         torch.save(self._rotation, os.path.join(parent_path, "rotation.pt"))
-        # A contiguous view still owns the 50M-row storage. Clone to serialize
-        # only live rows rather than all unused preallocated capacity.
-        torch.save(self._parameters.detach().clone(), os.path.join(parent_path, "parameters.pt"))
-        # Early exports may still use a lower SH degree. Restoring the maximum
-        # degree can change the rendered image even with identical tensors.
-        with open(os.path.join(parent_path, "render_state.json"), "w") as stream:
-            json.dump(dict(format_version=1, active_sh_degree=self.active_sh_degree,
-                           max_sh_degree=self.max_sh_degree), stream)
-            stream.write("\n")
+        torch.save(self._parameters, os.path.join(parent_path, "parameters.pt"))
 
     def load_tensors(self, parent_path):
         _xyz = torch.load(os.path.join(parent_path, "xyz.pt"), map_location="cpu")
@@ -283,12 +587,9 @@ class GaussianModelCLMOffload(BaseGaussianModel):
             parameters_grad_buffer_array = numba.cuda.pinned_array(
                 (self.args.prealloc_capacity, 48), dtype=np.float32
             )
+            parameters_grad_buffer_array.fill(0)
             self.parameters_grad_buffer = torch.from_numpy(parameters_grad_buffer_array)
             assert self.parameters_grad_buffer.is_pinned()
-            # pinned_array has empty semantics. Dense Adam reads invisible rows
-            # before the GPU writes any gradients. Initialize the whole capacity,
-            # including rows that become active after future densification.
-            self.parameters_grad_buffer.zero_()
 
         # xyz, opacity, scaling, rotation on GPU
         self._xyz = nn.Parameter(_xyz.to("cuda").requires_grad_(True))
@@ -304,16 +605,7 @@ class GaussianModelCLMOffload(BaseGaussianModel):
         )
 
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
-        render_state = os.path.join(parent_path, "render_state.json")
-        self.active_sh_degree = self.max_sh_degree  # legacy exports lack metadata
-        if os.path.isfile(render_state):
-            with open(render_state) as stream:
-                state = json.load(stream)
-            degree = state["active_sh_degree"]
-            if (not isinstance(degree, int) or not 0 <= degree <= self.max_sh_degree
-                    or state["max_sh_degree"] != self.max_sh_degree):
-                raise ValueError(f"Incompatible SH degree in {render_state}")
-            self.active_sh_degree = degree
+        self.active_sh_degree = self.max_sh_degree
 
     def save_sub_plys(self, path, n_split, split_size):
         args = utils.get_args()
@@ -370,12 +662,19 @@ class GaussianModelCLMOffload(BaseGaussianModel):
                 (attribute, "f4") for attribute in self.construct_list_of_attributes()
             ]
 
-            elements = np.empty(end - start, dtype=dtype_full)
             attributes = np.concatenate(
                 (xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1
             )
             del xyz, normals, f_dc, f_rest, opacities, scale, rotation
-            elements[:] = list(map(tuple, attributes))
+            dtype_full = np.dtype(dtype_full)
+            if attributes.dtype != np.float32 or not attributes.flags.c_contiguous:
+                attributes = np.ascontiguousarray(attributes, dtype=np.float32)
+            if attributes.shape[1] * attributes.dtype.itemsize != dtype_full.itemsize:
+                raise RuntimeError(
+                    "PLY attribute layout does not match the structured dtype: "
+                    f"shape={attributes.shape}, itemsize={dtype_full.itemsize}"
+                )
+            elements = attributes.view(dtype_full).reshape(-1)
             el = PlyElement.describe(elements, "vertex")
 
             utils.log_cpu_memory_usage(
@@ -483,12 +782,9 @@ class GaussianModelCLMOffload(BaseGaussianModel):
             parameters_grad_buffer_array = numba.cuda.pinned_array(
                 (self.args.prealloc_capacity, 48), dtype=np.float32
             )
+            parameters_grad_buffer_array.fill(0)
             self.parameters_grad_buffer = torch.from_numpy(parameters_grad_buffer_array)
             assert self.parameters_grad_buffer.is_pinned()
-            # pinned_array has empty semantics. Dense Adam reads invisible rows
-            # before the GPU writes any gradients. Initialize the whole capacity,
-            # including rows that become active after future densification.
-            self.parameters_grad_buffer.zero_()
 
         # self.parameters_buffer = torch.empty((self.args.prealloc_capacity, 48), dtype=torch.float, pin_memory=True)
         # self.parameters_grad_buffer = torch.zeros((self.args.prealloc_capacity, 48), dtype=torch.float, pin_memory=True)
@@ -607,6 +903,88 @@ class GaussianModelCLMOffload(BaseGaussianModel):
         )
         return optimizable_tensors
 
+    def prepare_structural_prune(self):
+        """Quiesce CLM's split CPU/GPU state before changing Gaussian rows."""
+        old_count = int(self._xyz.shape[0])
+        torch.cuda.synchronize()
+        self.optimizer.zero_grad(set_to_none=True)
+        for parameter in self.all_parameters():
+            parameter.grad = None
+        if self.parameters_grad_buffer.numel() > 0:
+            self.parameters_grad_buffer[:old_count].zero_()
+        if hasattr(self, "signal_tensor_pinned"):
+            self.signal_tensor_pinned.zero_()
+        return old_count
+
+    def assert_structural_prune_consistent(self, expected_count):
+        """Fail early if a parameter, statistic, or Adam state kept stale rows."""
+        expected_count = int(expected_count)
+        named_rows = {
+            "xyz": self._xyz,
+            "opacity": self._opacity,
+            "scaling": self._scaling,
+            "rotation": self._rotation,
+            "parameters": self._parameters,
+            "features_dc": self._features_dc,
+            "features_rest": self._features_rest,
+            "xyz_gradient_accum": self.xyz_gradient_accum,
+            "denom": self.denom,
+            "opacity_accum": self.opacity_accum,
+            "opacity_denom": self.opacity_denom,
+            "max_radii2D": self.max_radii2D,
+            "sum_visible_count_in_one_batch": self.sum_visible_count_in_one_batch,
+        }
+        stale = {
+            name: int(tensor.shape[0])
+            for name, tensor in named_rows.items()
+            if tensor.ndim == 0 or int(tensor.shape[0]) != expected_count
+        }
+        if stale:
+            raise RuntimeError(
+                "CLM structural prune left inconsistent Gaussian rows: "
+                f"expected={expected_count}, actual={stale}"
+            )
+
+        for group in self.optimizer.param_groups:
+            parameter = group["params"][0]
+            if int(parameter.shape[0]) != expected_count:
+                raise RuntimeError(
+                    f"Optimizer parameter '{group['name']}' has "
+                    f"{parameter.shape[0]} rows after prune; expected "
+                    f"{expected_count}."
+                )
+            adam = (
+                self.optimizer.gpu_adam
+                if parameter.is_cuda
+                else self.optimizer.cpu_adam
+            )
+            state = adam.state.get(parameter)
+            if state is None:
+                raise RuntimeError(
+                    f"Missing Adam state for '{group['name']}' after prune."
+                )
+            for state_name in ("exp_avg", "exp_avg_sq", "momentum_buffer"):
+                value = state.get(state_name)
+                if value is not None and (
+                    value.ndim == 0 or int(value.shape[0]) != expected_count
+                ):
+                    raise RuntimeError(
+                        f"Adam state {group['name']}.{state_name} has "
+                        f"{tuple(value.shape)} after prune; expected first "
+                        f"dimension {expected_count}."
+                    )
+
+        if self.parameters_grad_buffer.numel() > 0:
+            # The pinned buffer retains preallocated capacity by design, but
+            # every address that could be reused as a new global row must be
+            # clean before the next offloaded batch.
+            if torch.count_nonzero(
+                self.parameters_grad_buffer[:expected_count]
+            ).item() != 0:
+                raise RuntimeError(
+                    "Pinned CLM gradient rows are non-zero after structural prune."
+                )
+
     def prune_points(self, mask):
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_unified_adam(valid_points_mask)
@@ -631,6 +1009,8 @@ class GaussianModelCLMOffload(BaseGaussianModel):
 
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
         self.denom = self.denom[valid_points_mask]
+        self.opacity_accum = self.opacity_accum[valid_points_mask]
+        self.opacity_denom = self.opacity_denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
         self.sum_visible_count_in_one_batch = self.sum_visible_count_in_one_batch[
             valid_points_mask
@@ -767,11 +1147,59 @@ class GaussianModelCLMOffload(BaseGaussianModel):
         assert self._features_dc.is_pinned()
         assert self._features_rest.is_pinned()
 
-        self.xyz_gradient_accum = torch.zeros(
-            (self.get_xyz.shape[0], 1), device=self.device
-        )
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device=self.device)
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device=self.device)
+        if getattr(self.args, "flat_reference_densification_statistics", False):
+            old_count = int(self.xyz_gradient_accum.shape[0])
+            new_count = int(self.get_xyz.shape[0])
+            if new_count < old_count:
+                raise RuntimeError(
+                    "Densification postfix unexpectedly reduced Gaussian rows."
+                )
+            added = new_count - old_count
+            self.xyz_gradient_accum = torch.cat(
+                [
+                    self.xyz_gradient_accum,
+                    torch.zeros((added, 1), device=self.device),
+                ],
+                dim=0,
+            )
+            self.denom = torch.cat(
+                [self.denom, torch.zeros((added, 1), device=self.device)],
+                dim=0,
+            )
+            self.opacity_accum = torch.cat(
+                [
+                    self.opacity_accum,
+                    torch.zeros((added, 1), device=self.device),
+                ],
+                dim=0,
+            )
+            self.opacity_denom = torch.cat(
+                [
+                    self.opacity_denom,
+                    torch.zeros((added, 1), device=self.device),
+                ],
+                dim=0,
+            )
+            self.max_radii2D = torch.cat(
+                [self.max_radii2D, torch.zeros(added, device=self.device)],
+                dim=0,
+            )
+        else:
+            self.xyz_gradient_accum = torch.zeros(
+                (self.get_xyz.shape[0], 1), device=self.device
+            )
+            self.denom = torch.zeros(
+                (self.get_xyz.shape[0], 1), device=self.device
+            )
+            self.opacity_accum = torch.zeros(
+                (self.get_xyz.shape[0], 1), device=self.device
+            )
+            self.opacity_denom = torch.zeros(
+                (self.get_xyz.shape[0], 1), device=self.device
+            )
+            self.max_radii2D = torch.zeros(
+                (self.get_xyz.shape[0]), device=self.device
+            )
         self.sum_visible_count_in_one_batch = torch.zeros(
             (self.get_xyz.shape[0]), device=self.device
         )
@@ -875,7 +1303,35 @@ class GaussianModelCLMOffload(BaseGaussianModel):
         # Normalize the gradients to [-1, 1] screen size
         grad[:, 0] *= width * 0.5
         grad[:, 1] *= height * 0.5
-        self.xyz_gradient_accum[send2gpu_final_filter_indices] += torch.norm(
-            grad, dim=-1, keepdim=True
-        )
-        self.denom[send2gpu_final_filter_indices] += 1
+        if getattr(self.args, "flat_reference_densification_statistics", False):
+            # After geometric multi-view supervision starts, CLM renders the
+            # union of Gaussians projected into the reference and neighbouring
+            # cameras. Rows visible only in the neighbour have radius zero in
+            # this training camera and must not mature the reference-camera
+            # statistics. The source anchor path likewise increments its
+            # visit/offset counters only for the current camera's visible rows.
+            visible = radii > 0
+            indices = send2gpu_final_filter_indices[visible].long()
+            visible_grad = torch.norm(grad[visible], dim=-1, keepdim=True)
+            self.xyz_gradient_accum.index_add_(0, indices, visible_grad)
+            self.denom.index_add_(
+                0,
+                indices,
+                torch.ones_like(visible_grad),
+            )
+            visible_opacity = torch.sigmoid(
+                self._opacity.detach()[indices]
+            )
+            self.opacity_accum.index_add_(0, indices, visible_opacity)
+            self.opacity_denom.index_add_(
+                0,
+                indices,
+                torch.ones_like(visible_opacity),
+            )
+        else:
+            # Preserve the legacy flat-CLM controller byte-for-byte outside
+            # the opt-in reference-statistics profile.
+            self.xyz_gradient_accum[send2gpu_final_filter_indices] += torch.norm(
+                grad, dim=-1, keepdim=True
+            )
+            self.denom[send2gpu_final_filter_indices] += 1

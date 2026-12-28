@@ -72,6 +72,8 @@ class BaseGaussianModel(ABC):
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
+        self.opacity_accum = torch.empty(0)
+        self.opacity_denom = torch.empty(0)
         self.optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
@@ -238,11 +240,26 @@ class BaseGaussianModel(ABC):
             (attribute, "f4") for attribute in self.construct_list_of_attributes()
         ]
 
-        elements = np.empty(xyz.shape[0], dtype=dtype_full)
         attributes = np.concatenate(
             (xyz, normals, f_dc, f_rest, opacities, scale, rotation), axis=1
         )
-        elements[:] = list(map(tuple, attributes))
+        # ``list(map(tuple, attributes))`` materializes one Python tuple (and
+        # Python scalar objects) per Gaussian.  For ten-million-point models
+        # that transient representation needs tens of GiB and can make the
+        # process disappear under systemd-oomd just before the final PLY is
+        # written.  Every PLY property here is a packed float32, so the
+        # contiguous attribute matrix can be viewed directly as the named
+        # structured dtype without copying or changing the bytes on disk.
+        dtype_full = np.dtype(dtype_full)
+        if attributes.dtype != np.float32 or not attributes.flags.c_contiguous:
+            attributes = np.ascontiguousarray(attributes, dtype=np.float32)
+        if attributes.shape[1] * attributes.dtype.itemsize != dtype_full.itemsize:
+            raise RuntimeError(
+                "PLY attribute layout does not match the structured dtype: "
+                f"shape={attributes.shape}, itemsize={dtype_full.itemsize}"
+            )
+        elements = attributes.view(dtype_full).reshape(-1)
+        del xyz, normals, f_dc, f_rest, opacities, scale, rotation
         el = PlyElement.describe(elements, "vertex")
 
         utils.log_cpu_memory_usage(
@@ -367,13 +384,56 @@ class BaseGaussianModel(ABC):
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         args = utils.get_args()
-        grads = self.xyz_gradient_accum / self.denom
-        grads[grads.isnan()] = 0.0
+        reference_statistics = getattr(
+            args, "flat_reference_densification_statistics", False
+        )
+        if reference_statistics:
+            from densification import reference_flat_growth_grads
+
+            grads, mature_growth = reference_flat_growth_grads(
+                self.xyz_gradient_accum, self.denom
+            )
+            utils.get_log_file().write(
+                "Reference flat growth statistics: mature={}/{} "
+                "(strict observations>40)\n".format(
+                    int(mature_growth.sum().item()), mature_growth.numel()
+                )
+            )
+            # Match adjust_anchor: every sufficiently observed gradient row is
+            # consumed at the event, whether or not it crosses the growth
+            # threshold. Immature rows remain live across topology events.
+            self.xyz_gradient_accum[mature_growth] = 0
+            self.denom[mature_growth] = 0
+        else:
+            grads = self.xyz_gradient_accum / self.denom
+            grads[grads.isnan()] = 0.0
 
         self.densify_and_clone(grads, max_grad, extent)
         self.densify_and_split(grads, max_grad, extent)
 
-        prune_mask = (self.get_opacity < min_opacity).squeeze()
+        if reference_statistics:
+            from densification import reference_flat_opacity_prune_mask
+
+            prune_mask, mature_opacity = reference_flat_opacity_prune_mask(
+                self.opacity_accum,
+                self.opacity_denom,
+                min_opacity,
+            )
+            utils.get_log_file().write(
+                "Reference flat opacity statistics: mature={}/{} "
+                "ordinary_prune={} (strict observations>80, opacity<{})\n".format(
+                    int(mature_opacity.sum().item()),
+                    mature_opacity.numel(),
+                    int(prune_mask.sum().item()),
+                    min_opacity,
+                )
+            )
+            # As in adjust_anchor, clear all mature visibility/opacity rows,
+            # including mature Gaussians that survive the opacity threshold.
+            self.opacity_accum[mature_opacity] = 0
+            self.opacity_denom[mature_opacity] = 0
+        else:
+            prune_mask = (self.get_opacity < min_opacity).squeeze()
         if max_screen_size:
             big_points_vs = self.max_radii2D > max_screen_size
             # NOTE: this is bug in its implementation.

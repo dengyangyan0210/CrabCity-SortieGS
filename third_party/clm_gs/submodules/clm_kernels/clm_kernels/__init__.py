@@ -15,6 +15,18 @@ from clm_kernels._C import (
     selective_adam_update,
     compute_sh_bwd_inplace,
 )
+try:
+    from clm_kernels._C import (
+        rasterize_depth_importance,
+        rasterize_flex_importance,
+        rasterize_top_contributor_depths,
+    )
+except ImportError as exc:
+    raise ImportError(
+        "clm_kernels was built without the CityGSMVS rasterization kernels; "
+        "reinstall it with `pip install --no-build-isolation --force-reinstall "
+        "submodules/clm_kernels`"
+    ) from exc
 from typing import Optional
 
 allowed_padding = ["same", "valid"]
@@ -97,4 +109,7 @@ __all__ = [
     "fused_ssim",
     "selective_adam_update",
     "spherical_harmonics_bwd_inplace",
+    "rasterize_depth_importance",
+    "rasterize_flex_importance",
+    "rasterize_top_contributor_depths",
 ]

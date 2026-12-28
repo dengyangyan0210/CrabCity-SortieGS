@@ -478,9 +478,11 @@ void Adam_Optimizer::Step_sparse_fused_1_v3(float* _params,
             size_t copy_size = ROW_TILE;
             if ((t + ROW_TILE) > num_rows) copy_size = num_rows - t;
             size_t offset = copy_size + t;
-size_t checks = 0, mismatches = 0;
+            size_t checks = 0, mismatches = 0;
 #pragma omp parallel reduction(+:checks,mismatches)
             {
+                // OpenMP workers may predate this optimizer. Set and restore
+                // MXCSR inside every worker, rather than only in Python/main.
                 ScopedDenormalMode mode_guard(denormal_mode);
                 if (measure_runtime) {
                     checks += 1;
@@ -803,6 +805,8 @@ int ds_batched_sparse_fused_adam_step(int optimizer_id,
     std::shared_ptr<Adam_Optimizer> opt =
         std::static_pointer_cast<Adam_Optimizer>(s_optimizers[optimizer_id]);
 
+    TORCH_CHECK(opt->denormal_mode < 0 || version == 3,
+                "Explicit FTZ/DAZ mode requires the CLM batched v3 CPU Adam kernel");
     ScopedDenormalMode caller_mode(opt->denormal_mode);
     opt->compute_ms = opt->signal_wait_ms = 0;
     opt->thread_checks = opt->mode_mismatches = 0;

@@ -21,6 +21,7 @@ import numpy as np
 import random
 import os
 import time
+import gc
 from argparse import Namespace
 import psutil
 
@@ -456,21 +457,58 @@ def drop_duplicate_gaussians(model_params, drop_duplicate_gaussians_coeff):
     )
 
 
+def prune_completed_checkpoints(root, keep):
+    """Only retire older completed saves after the newest save was published."""
+    if keep <= 0:
+        return
+    import shutil
+    from pathlib import Path
+    completed = sorted(
+        (p for p in Path(root).iterdir()
+         if p.is_dir() and p.name.isdigit() and (p / "chkpnt.pth").is_file()),
+        key=lambda p: int(p.name),
+    )
+    for folder in completed[:-keep]:
+        shutil.rmtree(folder)
+
+
+def atomic_torch_save(value, path):
+    """Atomically save, then collect serializer cycles even if CLM disabled GC."""
+    path = os.fspath(path)
+    temporary_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(temporary_path, "wb") as checkpoint_file:
+            torch.save(value, checkpoint_file)
+            checkpoint_file.flush()
+            os.fsync(checkpoint_file.fileno())
+        os.replace(temporary_path, path)
+    finally:
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        finally:
+            # torch.save's local Pickler class/closure can retain its storage
+            # table in a Python reference cycle. CLM disables automatic GC, so
+            # otherwise every save keeps the temporary CPU snapshot alive
+            # (about 8.3 GiB per save for the Gymnasium 26M-Gaussian model).
+            # Collect only at this infrequent save boundary, without changing
+            # the training loop's GC mode or any live optimizer tensors.
+            gc.collect()
+
+
 def load_checkpoint(args):
-    # Single GPU mode - load checkpoint from single file
-    if args.start_checkpoint[-1] != "/":
-        args.start_checkpoint += "/"
-
-    # Find the checkpoint file in the directory
-    checkpoint_files = [
-        f for f in os.listdir(args.start_checkpoint) if f.endswith(".pth")
-    ]
-    assert len(checkpoint_files) > 0, "No checkpoint files found in the directory"
-
-    # Use the first checkpoint file (assuming single GPU checkpoint)
-    file_name = args.start_checkpoint + checkpoint_files[0]
+    # Single GPU mode - load the atomically committed checkpoint file.  An
+    # interrupted save can leave the iteration directory (and a .tmp file),
+    # neither of which should be accepted as resumable state.
+    checkpoint_dir = os.path.abspath(os.path.expanduser(args.start_checkpoint))
+    file_name = os.path.join(checkpoint_dir, "chkpnt.pth")
+    if not os.path.isfile(file_name):
+        raise FileNotFoundError(
+            f"No complete checkpoint found at {file_name}. "
+            "The training process may have stopped while saving it."
+        )
     (model_params, start_from_this_iteration) = torch.load(
-        file_name, map_location=torch.device("cpu")
+        file_name, map_location=torch.device("cpu"), mmap=True, weights_only=False
     )
 
     if args.drop_duplicate_gaussians_coeff != 1.0:

@@ -1,124 +1,103 @@
 #!/usr/bin/env python3
-"""Unified Continual 3DGS Training Entrypoint (`train_continual_update.py`).
-
-Defaults to our primary configuration:
-  - Stage 1/2: 4D Manifold Bilateral Scale Modulation + Beer-Lambert Volumetric Deficit Seeding (`D_occ`)
-  - Stage 3  : 5-D Fisher Information Plasticity Network (`Fisher NSP-Net`, `lambda_stab = 0.80`)
-               + Fused Decoupled Geometric Step Modulation + Co-Visibility Multi-View LNCC Stitching
-  - Stage 4  : Chrono-Solar Dual-Scale (`2.5m + 0.35m`) Solid Surface-Voxel Jensen MM Consolidation
-               & Closed-Form Shared Base Color `f_0` Purification
-"""
-from __future__ import annotations
-
+"""Train the 8-D Bi-Dir NSP-Net update and consolidate appearance with Chrono-Solar."""
 import argparse
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
-from continual_gs.plasticity.fisher_plasticity_net import FisherNSPConfig
-from continual_gs.closed_loop.chrono_solar_hooks import (
-    compute_strict_chrono_quota_split,
-    run_phase2_chrono_mm_consolidation,
-)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+MANIFEST = json.loads((ROOT / "configs/crabcity_benchmark_manifest.json").read_text())
+SCENES = {s["name"]: s for s in MANIFEST["scenes"]}
 
 
-def parse_args() -> argparse.Namespace:
+def exposure_plan(n_base, n_update, budget, passes, base_quota=None):
+    if min(n_base, n_update, budget) <= 0 or budget % 4 or passes < 0:
+        raise ValueError("Require nonempty training splits, a positive multiple of four views and nonnegative passes")
+    base = round(budget * n_base / (n_base + n_update)) if base_quota is None else base_quota
+    if not 0 <= base <= budget:
+        raise ValueError("Invalid BASE exposure quota")
+    return dict(phase1_iters=budget, phase1_base=base, phase1_update=budget-base,
+                phase2_mm_passes=passes, phase2_base=passes*n_base, phase2_update=passes*n_update)
+
+
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        "--scene",
-        default="Gymnasium",
-        choices=("Gymnasium", "OfficeBuilding", "Residentialbuilding", "campus", "park", "forest"),
-    )
-    p.add_argument(
-        "--dataset-root",
-        type=Path,
-        default=Path(os.environ.get("CRABCITY_ROOT", "./data/CrabCity")),
-    )
+    p.add_argument("--scene", choices=SCENES, default="Gymnasium")
+    p.add_argument("--dataset-root", type=Path, default=Path(os.getenv("CRABCITY_ROOT", "data/CrabCity")))
     p.add_argument("--initial-checkpoint", type=Path, required=True)
-    p.add_argument("--seed-ply", type=Path, default=None)
+    p.add_argument("--seed-ply", type=Path, help="Override the released 300k depth-guided seeds")
     p.add_argument("--output-dir", type=Path, required=True)
-    p.add_argument("--clm-backbone-root", type=Path, default=REPO_ROOT / "third_party/clm_gs")
-    p.add_argument("--fisher-lambda-stab", type=float, default=0.80, help="0.80 (balanced default) or 1.05 (compact)")
-    p.add_argument("--fisher-tau-ent", type=float, default=0.20)
+    p.add_argument("--clm-backbone-root", type=Path, default=ROOT / "third_party/clm_gs")
     p.add_argument("--enable-chrono-solar", action="store_true", default=True)
     p.add_argument("--no-chrono-solar", dest="enable_chrono_solar", action="store_false")
     p.add_argument("--chrono-mm-passes", type=int, default=5)
-    p.add_argument("--total-budget", type=int, default=30000)
-    p.add_argument("--base-percent", type=float, default=25.0)
-    p.add_argument("--prealloc-capacity", type=int, default=42_000_000)
+    p.add_argument("--total-budget", type=int, default=30000, help="Primary views before appearance consolidation")
+    p.add_argument("--prealloc-capacity", type=int, default=65_000_000)
     p.add_argument("--gpu", type=int, default=0)
-    p.add_argument("--dry-run", action="store_true")
-    return p.parse_args()
-
-
-def main() -> int:
-    args = parse_args()
-    scene_dir = args.dataset_root / args.scene
-    protocol_dir = scene_dir / "manifests/update_gauu_ratio01_citygsmvs_100k_v2"
-    aligned_source = scene_dir / "dataset/aligned_source"
-    images_dir = scene_dir / "dataset/images_4"
-
-    fisher_cfg = FisherNSPConfig(
-        lambda_stab=float(args.fisher_lambda_stab),
-        tau_ent=float(args.fisher_tau_ent),
-    )
-
-    n_b_tr = len((protocol_dir / "base_train.txt").read_text().splitlines()) if (protocol_dir / "base_train.txt").is_file() else 1448
-    n_u_tr = len((protocol_dir / "update_train.txt").read_text().splitlines()) if (protocol_dir / "update_train.txt").is_file() else 430
-
-    if args.enable_chrono_solar:
-        quota = compute_strict_chrono_quota_split(
-            total_budget=int(args.total_budget),
-            base_pct=float(args.base_percent),
-            n_base_train=n_b_tr,
-            n_update_train=n_u_tr,
-            n_mm_passes=int(args.chrono_mm_passes),
-            base_min_visits=12,
-        )
-    else:
-        b_tot = int(round(args.total_budget * args.base_percent / 100.0))
-        quota = {"phase1_iters": args.total_budget, "phase1_base": b_tot, "phase1_update": args.total_budget - b_tot, "phase2_total": 0}
-
-    print(
-        f"[ContinualGS] Scene={args.scene} | FisherNSP(in_dim={fisher_cfg.in_dim}, lambda_stab={fisher_cfg.lambda_stab}) | "
-        f"ChronoSolar={args.enable_chrono_solar} | Quota={quota}",
-        flush=True,
-    )
+    p.add_argument("--dry-run", action="store_true", help="Show the release schedule without loading data or CUDA")
+    args = p.parse_args(argv)
+    scene = (args.dataset_root / args.scene).resolve()
+    out = args.output_dir.resolve()
+    splits = SCENES[args.scene]["splits"]
+    cfg = MANIFEST["default_method_config"]["stage3_gate_config"]
+    if args.enable_chrono_solar and args.chrono_mm_passes < 1:
+        p.error("--chrono-mm-passes must be positive")
+    try:
+        reference = SCENES[args.scene]["primary_exposures"]
+        base_quota = reference["base"] if args.total_budget == sum(reference.values()) else None
+        quota = exposure_plan(splits["base_train"], splits["update_train"], args.total_budget,
+                              args.chrono_mm_passes if args.enable_chrono_solar else 0, base_quota)
+    except ValueError as e:
+        p.error(str(e))
+    print(json.dumps(dict(scene=args.scene, gate="8-D Bi-Dir NSP-Net", config=cfg, quota=quota)), flush=True)
     if args.dry_run:
-        return 0
+        return
 
-    from continual_gs.closed_loop.worker import run_continual_worker
-    p1_ckpt = run_continual_worker(
-        scene_dir=scene_dir,
-        initial_checkpoint=args.initial_checkpoint,
-        seed_ply=args.seed_ply,
-        clm_backbone_root=args.clm_backbone_root,
-        output_dir=args.output_dir,
-        fisher_cfg=fisher_cfg,
-        total_budget=int(args.total_budget),
-        base_percent=float(args.base_percent),
-        enable_chrono_phase1=bool(args.enable_chrono_solar),
-        chrono_mm_passes=int(args.chrono_mm_passes),
-        prealloc_capacity=int(args.prealloc_capacity),
-        gpu=int(args.gpu),
-    )
+    os.environ["CUDA_VISIBLE_DEVICES"] = str(args.gpu)
+    os.environ.setdefault("OMP_NUM_THREADS", "8")
+    os.environ.setdefault("MKL_NUM_THREADS", "8")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    inputs = scene / "training"
+    seeds = (args.seed_ply or inputs / "seeds.ply").resolve()
+    proto = scene / "manifests/update_gauu_ratio01_citygsmvs_100k_v2"
+    sparse = scene / "dataset/aligned_source/sparse/0"
+    initial = args.initial_checkpoint.resolve()
+    for path in [seeds, inputs / "depth_priors.npz", inputs / "scales.json",
+                 inputs / "multi_view_joint.json", inputs / "tracks/images.bin",
+                 sparse / "images.bin", sparse / "cameras.bin", args.clm_backbone_root / "citygsmvs/runtime.py",
+                 *(initial / f"{n}.pt" for n in ("xyz", "scaling", "opacity", "rotation", "parameters"))]:
+        if not path.is_file():
+            p.error(f"Missing input: {path}")
+    if out.exists() and any(out.iterdir()):
+        p.error(f"Use a new or empty output directory: {out}")
+    from continual_gs.utils.data_tools import read_names
+    base, update, joint, held_out = [read_names(proto / f"{name}.txt")
+                                    for name in ("base_train", "update_train", "joint_train", "eval")]
+    if ((len(base), len(update)) != (splits["base_train"], splits["update_train"])
+            or len(set(base + update)) != len(base) + len(update)
+            or set(base + update) != set(joint) or set(joint).intersection(held_out)):
+        p.error("Invalid or overlapping training and evaluation splits")
+    if not args.enable_chrono_solar:
+        from continual_gs.closed_loop.worker import run_continual_worker
+        run_continual_worker(scene_dir=scene, initial_checkpoint=initial, seed_ply=seeds,
+                             clm_backbone_root=args.clm_backbone_root.resolve(), output_dir=out,
+                             gate_config=cfg, quota=quota, prealloc_capacity=args.prealloc_capacity)
+        return
 
-    if args.enable_chrono_solar:
-        run_phase2_chrono_mm_consolidation(
-            phase1_checkpoint=p1_ckpt,
-            aligned_source=aligned_source,
-            images_dir=images_dir,
-            protocol_dir=protocol_dir,
-            output_dir=args.output_dir,
-            n_mm_passes=int(args.chrono_mm_passes),
-            gpu=int(args.gpu),
-        )
-    return 0
+    # Release the geometry worker's CUDA context before allocating the appearance pyramid.
+    cmd = sys.argv[1:] if argv is None else argv
+    subprocess.run([sys.executable, str(Path(__file__).resolve()), *cmd, "--no-chrono-solar"], check=True)
+    from continual_gs.closed_loop.chrono_solar_hooks import run_phase2_chrono_mm_consolidation
+    snap = out / "saved_tensors_pre_mutation" / f"iteration_{args.total_budget-3}"
+    stats = run_phase2_chrono_mm_consolidation(
+        pre_snap_dir=snap, final_snap_dir=snap, chrono_save_path=out / "chrono_solar_pyramid.pt",
+        sparse_dir=sparse, images_dir=scene / "dataset/images_4", base_train_names=base,
+        update_train_names=update, quota=quota, warm_W34=None, seed=42)
+    (out / "chrono_mm_stats.json").write_text(json.dumps(stats, indent=2) + "\n")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

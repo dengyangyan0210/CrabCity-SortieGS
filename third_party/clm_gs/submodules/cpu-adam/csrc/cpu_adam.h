@@ -57,7 +57,7 @@ public:
     }
     ~Adam_Optimizer() {}
 
-    // -1 preserves the caller's mode; 0/1 explicitly disable/enable FTZ+DAZ.
+    // -1 inherits the caller; 0/1 disable/enable FTZ and DAZ in v3 workers.
     int denormal_mode = -1;
     bool measure_runtime = false;
     double compute_ms = 0, signal_wait_ms = 0;

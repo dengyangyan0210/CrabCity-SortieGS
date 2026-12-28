@@ -14,6 +14,7 @@ from strategies.base_engine import (
     TILE_SIZE,
     calculate_filters,
     pipeline_forward_one_step,
+    pipeline_forward_geometry_one_step,
 )
 
 
@@ -29,7 +30,7 @@ def naive_offload_eval_one_cam(
     rotation_gpu = gaussians.get_rotation.to("cuda")
     shs_gpu = gaussians.get_features.to("cuda")
 
-    rendered_image, _, _ = pipeline_forward_one_step(
+    rendered_image, _, _, _ = pipeline_forward_one_step(
         filtered_opacity_gpu=opacity_gpu,
         filtered_scaling_gpu=scaling_gpu,
         filtered_rotation_gpu=rotation_gpu,
@@ -47,8 +48,7 @@ def naive_offload_eval_one_cam(
 
 
 def naive_offload_train_one_batch(
-    gaussians, scene, batched_cameras, background, sparse_adam=False,
-    geometry_supervisor=None,
+    gaussians, scene, batched_cameras, background, sparse_adam=False, citygsmvs_runtime=None
 ):
     """
     A naive offload implementation for 3DGS.
@@ -107,13 +107,30 @@ def naive_offload_train_one_batch(
         # Calculate which gaussians are visible for each camera (frustum culling)
         # This determines which subset of gaussians to render for each camera
         torch.cuda.nvtx.range_push("calculate_filters")
+        filter_cameras = list(batched_cameras)
+        nearest_filter_indices = {}
+        if citygsmvs_runtime is not None:
+            for camera_index, camera in enumerate(batched_cameras):
+                nearest = citygsmvs_runtime.ncc_camera(camera)
+                if nearest is not None:
+                    nearest_filter_indices[camera_index] = len(filter_cameras)
+                    filter_cameras.append(nearest)
         filters, camera_ids, gaussian_ids = calculate_filters(
-            batched_cameras,
+            filter_cameras,
             xyz_gpu,
             opacity_gpu_origin,
             scaling_gpu_origin,
             rotation_gpu_origin,
         )  # Returns: list of index tensors, one per camera
+        if citygsmvs_runtime is not None:
+            filters = [
+                torch.unique(
+                    torch.cat((filters[index], filters[nearest_filter_indices[index]]))
+                    if index in nearest_filter_indices
+                    else filters[index]
+                )
+                for index in range(bsz)
+            ]
         del opacity_gpu_origin, scaling_gpu_origin, rotation_gpu_origin
         torch.cuda.nvtx.range_pop()
 
@@ -203,9 +220,7 @@ def naive_offload_train_one_batch(
         # ------------------------------------------------------------------------
         # 3.2: Forward pass - Render image
         # ------------------------------------------------------------------------
-        forward_kwargs = ({"geometry_supervisor": geometry_supervisor}
-                          if geometry_supervisor is not None else {})
-        result = pipeline_forward_one_step(
+        rendered_image, means2D, radiis, render_package = pipeline_forward_one_step(
             filtered_opacity,
             filtered_scaling,
             filtered_rotation,
@@ -217,17 +232,26 @@ def naive_offload_train_one_batch(
             background,
             None,
             eval=False,
-            **forward_kwargs,
+            citygsmvs_runtime=citygsmvs_runtime,
         )
-        rendered_image, means2D, radiis = result[:3]
 
         # ------------------------------------------------------------------------
         # 3.3: Backward pass - Compute loss and gradients
         # ------------------------------------------------------------------------
         loss = torch_compiled_loss(rendered_image, camera.original_image)
-        if geometry_supervisor is not None:
-            loss = loss + result[3]
-        del result
+        nearest_package = None
+        if citygsmvs_runtime is not None:
+            nearest_camera = citygsmvs_runtime.ncc_camera(camera)
+            if nearest_camera is not None:
+                with torch.no_grad():
+                    nearest_package = pipeline_forward_geometry_one_step(
+                        filtered_opacity.detach(),
+                        filtered_scaling.detach(),
+                        filtered_rotation.detach(),
+                        filtered_xyz.detach(),
+                        nearest_camera,
+                    )
+            loss = citygsmvs_runtime.loss(loss, render_package, nearest_package, camera)
         loss.backward()
         losses.append(loss.detach())
 
@@ -288,15 +312,14 @@ def naive_offload_train_one_batch(
         if sparse_adam:
             torch.cuda.nvtx.range_push("update visibility")
             # Mark which gaussians received gradients in this iteration
-            src = torch.ones(
-                (len(filters[micro_idx]),), dtype=torch.bool, device="cuda"
-            )
-            visibility.scatter_(dim=0, index=filters[micro_idx], src=src)
+            visible_filter = this_filter[radiis.squeeze(0) > 0]
+            src = torch.ones((len(visible_filter),), dtype=torch.bool, device="cuda")
+            visibility.scatter_(dim=0, index=visible_filter, src=src)
             del src
             torch.cuda.nvtx.range_pop()
 
         # Cleanup temporary tensors
-        del loss, rendered_image, means2D, radiis
+        del loss, rendered_image, means2D, radiis, render_package, nearest_package
         torch.cuda.nvtx.range_pop()
 
     # ============================================================================

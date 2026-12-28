@@ -29,16 +29,16 @@ class NSPConfig:
     lr: float = 3e-3
     weight_decay: float = 1e-4
     # Continual variational trade-off: historical stability weight & entropy temperature
-    lambda_stab: float = 1.0
+    lambda_stab: float = 0.95
     tau_ent: float = 0.20
     # Bi-directional geometric Adam step modulation (`gamma_geo_min` brake -> `gamma_pos_max` accelerator)
-    gamma_geo_min: float = 0.35
-    gamma_pos_max: float = 1.00
-    gamma_cov_max: float = 1.00
+    gamma_geo_min: float = 0.25
+    gamma_pos_max: float = 3.50
+    gamma_cov_max: float = 1.15
     # Bi-directional topological densification gain (`eta_topo_max > 1` reinvests freed capacity into UPDATE)
     eta_topo_max: float = 1.00
     # Natural unconsolidated plasticity drive for 0-iter seeds & newly spawned primitives (`1 - is_hist`)
-    unconsolidated_prior: float = 0.00
+    unconsolidated_prior: float = 0.75
     # Online running EMA smoothing factor for per-primitive view statistics
     ema_alpha: float = 0.25
     # Subsample size per optimizer step for training `PlasticityNet` (< 0.2 ms/step)

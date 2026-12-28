@@ -3,7 +3,6 @@ import math
 import threading
 import utils.general_utils as utils
 import clm_kernels
-import fast_tsp
 from gsplat import (
     fully_fused_projection,
     spherical_harmonics,
@@ -24,7 +23,12 @@ from strategies.base_engine import (
     TILE_SIZE,
     calculate_filters,
     pipeline_forward_one_step,
+    pipeline_forward_geometry_one_step,
 )
+from citygsmvs.rendering import minimal_auxiliary_package, render_auxiliary_maps
+from citygsmvs.timing import cuda_timing, host_timing, render_memory_scope
+from citygsmvs import cpu_adam_runtime
+from strategies.clm_offload.order_utils import solve_microbatch_order
 
 
 def pipeline_forward_one_step_shs_inplace(
@@ -38,7 +42,7 @@ def pipeline_forward_one_step_shs_inplace(
     gaussians,
     background,
     pipe_args,
-    geometry_supervisor=None,
+    citygsmvs_runtime=None,
 ):
     MICRO_BATCH_SIZE = 1  # NOTE: microbatch here only contains one camera.
 
@@ -99,6 +103,8 @@ def pipeline_forward_one_step_shs_inplace(
     isect_offsets = isect_offset_encode(
         isect_ids, MICRO_BATCH_SIZE, tile_width, tile_height
     )  # (MICRO_BATCH_SIZE, tile_height, tile_width)
+    # Sorting keys and tile counts are not used by either rasterizer/backward.
+    del isect_ids, _
 
     # Rasterize to pixels. batched_rendered_image: (B, image_height, image_width, 3)
     backgrounds = (
@@ -118,22 +124,38 @@ def pipeline_forward_one_step_shs_inplace(
     )
 
     rendered_image = rendered_image.squeeze(0).permute(2, 0, 1).contiguous()
+    render_package = None
+    if citygsmvs_runtime is not None:
+        if citygsmvs_runtime.needs_auxiliary(camera):
+            render_package = render_auxiliary_maps(
+                filtered_xyz_gpu,
+                filtered_scaling_gpu,
+                filtered_rotation_gpu,
+                batched_opacities,
+                camera,
+                batched_means2D,
+                batched_radiis,
+                batched_depths,
+                batched_conics,
+                isect_offsets,
+                flatten_ids,
+                image_width,
+                image_height,
+                TILE_SIZE,
+                render_top_depths=citygsmvs_runtime.needs_top_depths(camera),
+                top_k=citygsmvs_runtime.args.citygsmvs_num_depth_samples,
+            )
+        else:
+            render_package = minimal_auxiliary_package(filtered_scaling_gpu, batched_radiis)
 
-    result = (
+    return (
         rendered_image,
         batched_means2D,
         batched_radiis,
         batched_colors_detached,
         dirs,
+        render_package,
     )
-    if geometry_supervisor is not None:
-        geometry_loss = geometry_supervisor.render_loss(
-            camera, filtered_xyz_gpu, filtered_scaling_gpu, filtered_rotation_gpu,
-            filtered_opacity_gpu, K, batched_means2D, batched_radiis, batched_conics,
-            isect_offsets, flatten_ids, image_width, image_height, TILE_SIZE,
-        )
-        result += (geometry_loss,)
-    return result
 
 
 import threading
@@ -185,7 +207,10 @@ def order_calculation(filters, batched_cameras, n_gaussians, bsz, perm_generator
     torch.cuda.nvtx.range_pop()
 
     torch.cuda.nvtx.range_push("solve order: tsp")
-    ordered_cams = fast_tsp.find_tour(distance_matrix, 0.001)
+    ordered_cams = solve_microbatch_order(
+        distance_matrix,
+        deterministic=getattr(args, "deterministic_microbatch_order", False),
+    )
     # find the minimum sparsity camera
     if args.reorder_by_min_sparsity_at_end:
         min_sparsity_i = bsz - 1
@@ -199,10 +224,6 @@ def order_calculation(filters, batched_cameras, n_gaussians, bsz, perm_generator
         )
 
     torch.cuda.nvtx.range_pop()
-    benchmark = (getattr(args, "_adam_benchmark", None)
-                 or getattr(args, "_runtime_diagnostics", None))
-    if benchmark is not None:
-        ordered_cams = benchmark.camera_order(ordered_cams)
     batched_cameras = [batched_cameras[i] for i in ordered_cams]
     filters = [filters[i] for i in ordered_cams]
     sparsity = [len(filters[i]) / float(n_gaussians) for i in range(bsz)]
@@ -282,21 +303,19 @@ def order_calculation(filters, batched_cameras, n_gaussians, bsz, perm_generator
         sum([len(indicies) for indicies in finish_indices_filters]) == n_gaussians
     ), f"{sum([len(indicies) for indicies in finish_indices_filters])}, {n_gaussians}"
     # Check max index (skip empty tensors)
-    non_empty_max = [
-        indicies.max().item()
-        for indicies in finish_indices_filters
-        if len(indicies) > 0
+    non_empty_bounds = [
+        (indices.min().item(), indices.max().item())
+        for indices in finish_indices_filters
+        if len(indices) > 0
     ]
-    if non_empty_max:
-        max_index = max(non_empty_max)
-        if max_index >= n_gaussians:
-            import pdb
-
-            pdb.set_trace()
-            print(
-                f"WARNING: Found invalid index {max_index} >= {n_gaussians}, will filter it out"
+    if non_empty_bounds:
+        min_index = min(lower for lower, _ in non_empty_bounds)
+        max_index = max(upper for _, upper in non_empty_bounds)
+        if min_index < 0 or max_index >= n_gaussians:
+            raise RuntimeError(
+                "CPU Adam received an out-of-range Gaussian index: "
+                f"range=[{min_index}, {max_index}], rows={n_gaussians}"
             )
-        # assert max_index < n_gaussians, f"max of indices < n_gaussians: {max_index} < {n_gaussians}"
 
     return (
         finish_indices_filters,
@@ -330,14 +349,29 @@ def cpuadam_thread(
     parameters.grad = parameters_grad
     if not args.stop_update_param:
         torch.cuda.nvtx.range_push("cpu_adam.sparse_step()")
-        cpu_adam.batched_sparse_step(
-            batch_size=bsz,
-            batched_sparse_indices=finish_indices_filters,
-            signal_tensor_pinned=signal_tensor_pinned,
-            version=version,
-            scale=1.0 / bsz,
-            sparse_adam=args.sparse_adam,
+        observer = getattr(args, "_runtime_timings", None)
+        measure = observer is not None and observer.active
+        controlled = cpu_adam_runtime.configure(
+            cpu_adam, getattr(args, "cpu_adam_denormal_mode", "inherit"), measure,
         )
+        with host_timing(args, "cpu_adam"):
+            cpu_adam.batched_sparse_step(
+                batch_size=bsz,
+                batched_sparse_indices=finish_indices_filters,
+                signal_tensor_pinned=signal_tensor_pinned,
+                version=version,
+                scale=1.0 / bsz,
+                sparse_adam=args.sparse_adam,
+            )
+        if controlled and measure:
+            statistics = cpu_adam_runtime.stats(cpu_adam)
+            observer.record(**statistics)
+            if statistics["cpu_adam_mode_mismatches"]:
+                raise RuntimeError("FTZ/DAZ mode did not reach every CPU Adam OpenMP worker")
+            first_partition = 1 if args.sparse_adam else 0
+            has_updates = any(len(indices) for indices in finish_indices_filters[first_partition:])
+            if has_updates and statistics["cpu_adam_thread_checks"] <= 0:
+                raise RuntimeError("CPU Adam v3 update did not report any OpenMP worker checks")
         torch.cuda.nvtx.range_pop()
 
     if version != 3:
@@ -346,6 +380,57 @@ def cpuadam_thread(
         torch.cuda.nvtx.range_pop()
 
     torch.cuda.nvtx.range_pop()
+
+
+def should_serialize_cpu_adam(args, citygsmvs_runtime):
+    """Return whether native CPU Adam must not overlap the CUDA forward pass."""
+    return bool(
+        getattr(args, "serialize_cpu_adam", False)
+        or (
+            citygsmvs_runtime is not None
+            and not getattr(
+                args,
+                "experimental_citygsmvs_cpu_adam_overlap",
+                False,
+            )
+        )
+    )
+
+
+def validate_cpu_adam_ready(
+    signal_tensor_pinned,
+    finish_indices_filters,
+    bsz,
+    n_gaussians,
+):
+    """Fail in Python before handing malformed buffers to the native updater."""
+    if signal_tensor_pinned.device.type != "cpu":
+        raise RuntimeError("CPU Adam signal tensor must reside on CPU")
+    if signal_tensor_pinned.dtype != torch.int32:
+        raise RuntimeError("CPU Adam signal tensor must have dtype int32")
+    if signal_tensor_pinned.numel() != bsz:
+        raise RuntimeError(
+            f"CPU Adam expected {bsz} signals, got {signal_tensor_pinned.numel()}"
+        )
+    if not signal_tensor_pinned.is_pinned():
+        raise RuntimeError("CPU Adam signal tensor must use pinned memory")
+    if not torch.all(signal_tensor_pinned == 1).item():
+        raise RuntimeError(
+            "CPU Adam was invoked before every GPU-to-CPU gradient transfer completed"
+        )
+    if len(finish_indices_filters) != bsz + 1:
+        raise RuntimeError(
+            "CPU Adam index partition must contain batch_size + 1 tensors"
+        )
+    if sum(indices.numel() for indices in finish_indices_filters) != n_gaussians:
+        raise RuntimeError(
+            "CPU Adam index partition does not cover every Gaussian exactly once"
+        )
+    for indices in finish_indices_filters:
+        if indices.device.type != "cpu" or indices.dtype != torch.int32:
+            raise RuntimeError("CPU Adam indices must be CPU int32 tensors")
+        if not indices.is_contiguous():
+            raise RuntimeError("CPU Adam indices must be contiguous")
 
 
 def clm_offload_train_one_batch(
@@ -357,7 +442,7 @@ def clm_offload_train_one_batch(
     pipe_args,
     comm_stream,
     perm_generator,
-    geometry_supervisor=None,
+    citygsmvs_runtime=None,
 ):
     """
     CLM Offload training 3D Gaussian Splatting on one batch of camera views.
@@ -378,12 +463,13 @@ def clm_offload_train_one_batch(
 
     bsz = len(batched_cameras)
     n_gaussians = gaussians._xyz.shape[0]
-    benchmark = (getattr(args, "_adam_benchmark", None)
-                 or getattr(args, "_runtime_diagnostics", None))
-    if benchmark is not None:
-        benchmark.host_start("engine_host_ms")
-        benchmark.host_start("filter_order_host_ms")
-        filter_timer = benchmark.cuda_start("filter_order_gpu_span_ms")
+
+    observer = getattr(args, "_runtime_timings", None)
+    filter_token = observer.cuda_start("filter_order") if observer is not None else None
+    if observer is not None:
+        observer.record(gaussians=n_gaussians,
+                        train_images=[camera.image_name for camera in batched_cameras])
+        observer.cuda_memory("update_begin", reset_peak=True)
 
     # Calculate which gaussians are visible for each camera
     with torch.no_grad():
@@ -395,13 +481,30 @@ def clm_offload_train_one_batch(
 
         torch.cuda.nvtx.range_push("calculate_filters")
         # Filters: list of indices indicating which gaussians are visible per camera
+        filter_cameras = list(batched_cameras)
+        nearest_filter_indices = {}
+        if citygsmvs_runtime is not None:
+            for camera_index, camera in enumerate(batched_cameras):
+                nearest = citygsmvs_runtime.ncc_camera(camera)
+                if nearest is not None:
+                    nearest_filter_indices[camera_index] = len(filter_cameras)
+                    filter_cameras.append(nearest)
         filters, camera_ids, gaussian_ids = calculate_filters(
-            batched_cameras,
+            filter_cameras,
             xyz_gpu,
             opacity_gpu_origin,
             scaling_gpu_origin,
             rotation_gpu_origin,
         )
+        if citygsmvs_runtime is not None:
+            filters = [
+                torch.unique(
+                    torch.cat((filters[index], filters[nearest_filter_indices[index]]))
+                    if index in nearest_filter_indices
+                    else filters[index]
+                )
+                for index in range(bsz)
+            ]
         del opacity_gpu_origin, scaling_gpu_origin, rotation_gpu_origin
         torch.cuda.nvtx.range_pop()
 
@@ -428,38 +531,45 @@ def clm_offload_train_one_batch(
     # ============================================================================
     # STAGE 2: CONCURRENT CPU THREAD INITIALIZATION
     # ============================================================================
-    # Start a background thread to perform CPU Adam updates asynchronously
-    # This overlaps CPU optimization with GPU computation
-    if not hasattr(gaussians, "signal_tensor_pinned"):
+    # CityGSMVS uses the serialized path by default.  The original CLM-GS
+    # background overlap is available only through an explicit experimental
+    # opt-in while host stability is validated independently.
+    if (
+        not hasattr(gaussians, "signal_tensor_pinned")
+        or gaussians.signal_tensor_pinned.numel() != bsz
+    ):
         gaussians.signal_tensor_pinned = torch.zeros(
             bsz, dtype=torch.int32, device="cpu", pin_memory=True
         )
     else:
         gaussians.signal_tensor_pinned.zero_()
-    signal_tensor_pinned = gaussians.signal_tensor_pinned  # does not help.
-    if benchmark is not None:
-        benchmark.cuda_end(filter_timer)
-    torch.cuda.synchronize()  # does not help.
-    if benchmark is not None:
-        benchmark.host_end("filter_order_host_ms")
-        benchmark.visibility(n_gaussians, finish_indices_filters, filters)
+    signal_tensor_pinned = gaussians.signal_tensor_pinned
+    serialize_cpu_adam = should_serialize_cpu_adam(args, citygsmvs_runtime)
+    if observer is not None:
+        observer.cuda_end(filter_token)
+        observer.record(cpu_adam_serialized=serialize_cpu_adam,
+                        cpu_adam_includes_signal_wait=not serialize_cpu_adam,
+                        visible_per_view=[len(indices) for indices in filters])
 
     microbatch_idx = 0
-    cpuadam_worker = threading.Thread(
-        target=(cpuadam_thread if benchmark is None else benchmark.cpu_worker(cpuadam_thread)),
-        args=(
-            bsz,
-            n_gaussians,
-            signal_tensor_pinned,
-            finish_indices_filters,
-            gaussians.optimizer.cpu_adam,
-            gaussians._parameters,
-            parameters_grad_buffer[:n_gaussians, :],
-            iteration,
-            args,
-        ),
+    cpuadam_args = (
+        bsz,
+        n_gaussians,
+        signal_tensor_pinned,
+        finish_indices_filters,
+        gaussians.optimizer.cpu_adam,
+        gaussians._parameters,
+        parameters_grad_buffer[:n_gaussians, :],
+        iteration,
+        args,
     )
-    cpuadam_worker.start()
+    cpuadam_worker = None
+    if not serialize_cpu_adam:
+        cpuadam_worker = threading.Thread(
+            target=cpuadam_thread,
+            args=cpuadam_args,
+        )
+        cpuadam_worker.start()
 
     # ============================================================================
     # STAGE 3: TRAINING STATE INITIALIZATION
@@ -521,8 +631,6 @@ def clm_offload_train_one_batch(
                     this_filter_len, 48, device="cuda", requires_grad=True
                 )
 
-                if benchmark is not None:
-                    sh_timer = benchmark.cuda_start("sh_h2d_gpu_ms", comm_stream)
                 send_shs2gpu_stream(
                     shs,
                     gaussians._parameters,
@@ -530,8 +638,6 @@ def clm_offload_train_one_batch(
                     grid_size,
                     block_size,
                 )
-                if benchmark is not None:
-                    benchmark.cuda_end(sh_timer)
                 shs_retents[micro_idx] = shs.detach()
                 cpu2gpu_event = torch.cuda.Event(enable_timing=True)
                 cpu2gpu_event.record(comm_stream)
@@ -648,8 +754,6 @@ def clm_offload_train_one_batch(
                 del idx_d
 
                 # Transfer SH coefficients: mix of retained (from GPU) and loaded (from CPU)
-                if benchmark is not None:
-                    sh_timer = benchmark.cuda_start("sh_h2d_gpu_ms", comm_stream)
                 send_shs2gpu_stream_retention(
                     shs_next,  # Output: SH for next iteration
                     gaussians._parameters,  # Input: SH on host (CPU)
@@ -665,8 +769,6 @@ def clm_offload_train_one_batch(
                     grid_size_D,
                     block_size_D,
                 )
-                if benchmark is not None:
-                    benchmark.cuda_end(sh_timer)
                 shs_next.requires_grad_(True)
                 del host_indices_to_param, param_indices_from_host
 
@@ -699,47 +801,79 @@ def clm_offload_train_one_batch(
         filtered_rotation_gpu = gaussians.rotation_activation(_filtered_rotation_gpu)
         torch.cuda.nvtx.range_pop()
 
+        # Render the no-grad source before the reference autograd graph exists.
+        # Both views use the same activated parameters and intersections as
+        # before; only image-sized source maps survive into the reference pass.
+        nearest_package = None
+        if citygsmvs_runtime is not None:
+            nearest_camera = citygsmvs_runtime.ncc_camera(batched_cameras[micro_idx])
+            if nearest_camera is not None:
+                if observer is not None:
+                    observer.add("neighbor_views", 1)
+                with render_memory_scope(args, "neighbor_render", nearest_camera, len(this_filter)), \
+                        torch.no_grad(), cuda_timing(args, "neighbor_render"):
+                    source_package = pipeline_forward_geometry_one_step(
+                        filtered_opacity_gpu.detach(),
+                        filtered_scaling_gpu.detach(),
+                        filtered_rotation_gpu.detach(),
+                        filtered_xyz_gpu.detach(),
+                        nearest_camera,
+                    )
+                # Keep only source depth and validity. Do not retain its
+                # per-Gaussian visibility/scales or unused normal maps.
+                nearest_package = {
+                    key: source_package[key] for key in ("plane_depth", "depth_valid")
+                }
+                del source_package
+
         # Wait for SH coefficients to finish loading from CPU
         cpu2gpu_event.wait(default_stream)
         filtered_shs = shs.requires_grad_(False)
-        if benchmark is not None:
-            forward_timer = benchmark.cuda_start("forward_loss_gpu_ms", default_stream)
 
         # Render image using filtered gaussian splatting
-        forward_kwargs = ({"geometry_supervisor": geometry_supervisor}
-                          if geometry_supervisor is not None else {})
-        result = pipeline_forward_one_step_shs_inplace(
-            filtered_opacity_gpu,
-            filtered_scaling_gpu,
-            filtered_rotation_gpu,
-            filtered_xyz_gpu,
-            filtered_shs,
-            batched_cameras[micro_idx],
-            scene,
-            gaussians,
-            background,
-            pipe_args,
-            **forward_kwargs,
-        )
-        rendered_image, batched_means2D, batched_radiis, batched_colors_detached, dirs = result[:5]
+        forward_token = observer.cuda_start("reference_render") if observer is not None else None
+        with render_memory_scope(args, "reference_render", batched_cameras[micro_idx], len(this_filter)):
+            (
+                rendered_image,
+                batched_means2D,
+                batched_radiis,
+                batched_colors_detached,
+                dirs,
+                render_package,
+            ) = pipeline_forward_one_step_shs_inplace(
+                filtered_opacity_gpu,
+                filtered_scaling_gpu,
+                filtered_rotation_gpu,
+                filtered_xyz_gpu,
+                filtered_shs,
+                batched_cameras[micro_idx],
+                scene,
+                gaussians,
+                background,
+                pipe_args,
+                citygsmvs_runtime=citygsmvs_runtime,
+            )
+        if observer is not None:
+            observer.cuda_end(forward_token)
 
         # Compute loss
         loss = torch_compiled_loss(
             rendered_image, batched_cameras[micro_idx].original_image
         )
-        if geometry_supervisor is not None:
-            loss = loss + result[5]
-        del result
+        if citygsmvs_runtime is not None:
+            loss = citygsmvs_runtime.loss(
+                loss,
+                render_package,
+                nearest_package,
+                batched_cameras[micro_idx],
+            )
         torch.cuda.nvtx.range_pop()
-        if benchmark is not None:
-            benchmark.cuda_end(forward_timer)
 
         # ------------------------------------------------------------------------
         # 4.4: Backward pass - Compute gradients
         # ------------------------------------------------------------------------
         torch.cuda.nvtx.range_push("backward_pass")
-        if benchmark is not None:
-            backward_timer = benchmark.cuda_start("backward_gpu_ms", default_stream)
+        backward_token = observer.cuda_start("backward_total") if observer is not None else None
         loss.backward()
 
         # Wait for shs_grad buffer to be ready
@@ -754,16 +888,14 @@ def clm_offload_train_one_batch(
             v_colors=batched_colors_detached.grad,
         )
         dirs.backward(v_dirs)
+        if observer is not None:
+            observer.cuda_end(backward_token)
         torch.cuda.nvtx.range_pop()
-        if benchmark is not None:
-            benchmark.cuda_end(backward_timer)
 
         # ------------------------------------------------------------------------
         # 4.5: Accumulate gradients back to full parameter tensors
         # ------------------------------------------------------------------------
         with torch.no_grad():
-            if benchmark is not None:
-                scatter_timer = benchmark.cuda_start("scatter_grad_gpu_ms", default_stream)
             torch.cuda.nvtx.range_push("scatter gpu grads back to origin")
             # Scatter filtered gradients back to full parameter gradient buffers
             gaussians._xyz.grad.scatter_add_(
@@ -785,11 +917,9 @@ def clm_offload_train_one_batch(
                 index=this_filter.reshape(-1, 1).expand(-1, 4),
             )
             torch.cuda.nvtx.range_pop()
-            if benchmark is not None:
-                benchmark.cuda_end(scatter_timer)
 
         # Cleanup temporary tensors
-        del rendered_image, batched_colors_detached, dirs, v_dirs
+        del rendered_image, batched_colors_detached, dirs, v_dirs, render_package, nearest_package
         shs = None
         del (
             filtered_xyz_gpu,
@@ -832,8 +962,6 @@ def clm_offload_train_one_batch(
                 shs_grad_next = torch.zeros_like(shs_next, device="cuda")
 
                 # Offload gradients: mix of retained (keep on GPU) and offloaded (send to CPU)
-                if benchmark is not None:
-                    grad_timer = benchmark.cuda_start("sh_grad_d2h_gpu_ms", comm_stream)
                 send_shs2cpu_grad_buffer_stream_retention(
                     shs_grad,  # Input: current SH gradients
                     parameters_grad_buffer[:N, :],  # Output: CPU gradient buffer
@@ -848,8 +976,6 @@ def clm_offload_train_one_batch(
                     grid_size_D,
                     block_size_D,
                 )
-                if benchmark is not None:
-                    benchmark.cuda_end(grad_timer)
                 shs_grad = shs_grad_next
                 shs_grad_init_event.record(comm_stream)
 
@@ -862,8 +988,6 @@ def clm_offload_train_one_batch(
             with torch.cuda.stream(comm_stream), torch.no_grad():
                 gpu2cpu_event.wait(comm_stream)
 
-                if benchmark is not None:
-                    grad_timer = benchmark.cuda_start("sh_grad_d2h_gpu_ms", comm_stream)
                 send_shs2cpu_grad_buffer_stream(
                     shs_grad,
                     parameters_grad_buffer[:N, :],
@@ -872,8 +996,6 @@ def clm_offload_train_one_batch(
                     grid_size,
                     block_size,
                 )
-                if benchmark is not None:
-                    benchmark.cuda_end(grad_timer)
 
                 # Signal CPU Adam thread that final gradients are ready
                 clm_kernels.set_signal(signal_tensor_pinned, microbatch_idx, 1)
@@ -912,7 +1034,9 @@ def clm_offload_train_one_batch(
 
     # Sanity checks for overlapped CPU Adam configuration
     assert microbatch_idx == bsz, "microbatch_idx should be equal to bsz."
-    assert args.lr_scale_mode == "sqrt", "Overlap CPUAdam only supports sqrt lr scaling"
+    assert args.lr_scale_mode in ("sqrt", "batch_mean"), (
+        "CLM CPU Adam supports sqrt scaling or an ordinary batch-mean Adam step"
+    )
     assert (
         not args.stop_update_param
     ), "Overlap CPUAdam does not support stop_update_param"
@@ -921,8 +1045,7 @@ def clm_offload_train_one_batch(
     # 5.1: GPU Adam optimizer step (for xyz, opacity, scaling, rotation)
     # ------------------------------------------------------------------------
     # Average gradients across batch size
-    if benchmark is not None:
-        adam_timer = benchmark.cuda_start("gpu_adam_gpu_ms", default_stream)
+    adam_token = observer.cuda_start("gpu_adam") if observer is not None else None
     for param in gaussians.all_parameters()[:4]:  # First 4 parameters are cached on GPU
         if param.grad is not None:
             param.grad /= args.bsz
@@ -936,14 +1059,17 @@ def clm_offload_train_one_batch(
             # Dense Adam: update all parameters
             gaussians.optimizer.gpu_adam.step()
     gaussians.optimizer.gpu_adam.zero_grad(set_to_none=True)
-    if benchmark is not None:
-        benchmark.cuda_end(adam_timer)
+    if observer is not None:
+        observer.cuda_end(adam_token)
 
     # ------------------------------------------------------------------------
     # 5.2: Wait for concurrent CPU Adam thread to complete
     # ------------------------------------------------------------------------
     # Optional: measure trailing overhead (time spent waiting for CPU Adam)
-    if args.log_cpu_adam_trailing_overhead:
+    measure_cpu_adam_trailing = (
+        args.log_cpu_adam_trailing_overhead and cpuadam_worker is not None
+    )
+    if measure_cpu_adam_trailing:
         cpu_adam_trail_default_start_event = torch.cuda.Event(enable_timing=True)
         cpu_adam_trail_default_end_event = torch.cuda.Event(enable_timing=True)
         cpu_adam_trail_default_start_event.record(default_stream)
@@ -952,20 +1078,26 @@ def clm_offload_train_one_batch(
         cpu_adam_trail_comm_end_event = torch.cuda.Event(enable_timing=True)
         cpu_adam_trail_comm_start_event.record(comm_stream)
 
-    # Block until CPU Adam thread finishes processing all micro-batches
-    if benchmark is not None:
-        benchmark.host_start("cpu_join_host_ms")
-        join_default = benchmark.cuda_start("cpu_join_default_stream_span_ms", default_stream)
-        join_comm = benchmark.cuda_start("cpu_join_comm_stream_span_ms", comm_stream)
-    cpuadam_worker.join()
-    if benchmark is not None:
-        benchmark.host_end("cpu_join_host_ms")
-        benchmark.cuda_end(join_default)
-        benchmark.cuda_end(join_comm)
-        benchmark.check_worker()
+    if cpuadam_worker is None:
+        # Both the default and communication streams must be complete before
+        # the native updater reads the pinned gradient buffer.  Running it in
+        # this thread also removes concurrent access to PyTorch/CUDA runtime
+        # state from a Python-created worker thread.
+        with host_timing(args, "cpu_adam_sync_wait"):
+            torch.cuda.synchronize()
+            validate_cpu_adam_ready(
+                signal_tensor_pinned,
+                finish_indices_filters,
+                bsz,
+                n_gaussians,
+            )
+        cpuadam_thread(*cpuadam_args)
+    else:
+        # Original CLM-GS fast path: block until the overlapped updater finishes.
+        cpuadam_worker.join()
 
     # Log CPU Adam trailing overhead if enabled
-    if args.log_cpu_adam_trailing_overhead:
+    if measure_cpu_adam_trailing:
         cpu_adam_trail_default_end_event.record(default_stream)
         cpu_adam_trail_default_start_event.synchronize()
         cpu_adam_trail_comm_end_event.record(comm_stream)
@@ -989,12 +1121,21 @@ def clm_offload_train_one_batch(
     # 5.3: Final synchronization and return
     # ------------------------------------------------------------------------
     torch.cuda.synchronize()
-    if benchmark is not None:
-        benchmark.host_end("engine_host_ms")
+    if observer is not None:
+        observer.cuda_memory("update_end")
     return losses, ordered_cams, sparsity
 
 
-def clm_offload_eval_one_cam(camera, gaussians, background, scene):
+def clm_offload_eval_one_cam(
+    camera,
+    gaussians,
+    background,
+    scene,
+    *,
+    return_range=False,
+    return_depth_package=False,
+    return_plane_depth=False,
+):
     # Prepare parameters.
     xyz_gpu = gaussians.get_xyz
     opacity_gpu_origin = gaussians.get_opacity
@@ -1031,7 +1172,7 @@ def clm_offload_eval_one_cam(camera, gaussians, background, scene):
     ).to("cuda")
 
     # Do rendering.
-    rendered_image, _, _ = pipeline_forward_one_step(
+    rendered_image, _, _, render_package = pipeline_forward_one_step(
         filtered_opacity_gpu=filtered_opacity_gpu,
         filtered_scaling_gpu=filtered_scaling_gpu,
         filtered_rotation_gpu=filtered_rotation_gpu,
@@ -1043,6 +1184,16 @@ def clm_offload_eval_one_cam(camera, gaussians, background, scene):
         background=background,
         pipe_args=None,
         eval=True,
+        render_range=return_range or return_depth_package,
+        render_plane_depth=return_plane_depth,
     )
 
+    if return_depth_package:
+        return rendered_image, render_package
+    if return_range:
+        return (
+            rendered_image,
+            render_package["expected_range"],
+            render_package["rendered_alpha"],
+        )
     return rendered_image

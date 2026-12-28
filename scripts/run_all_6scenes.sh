@@ -17,10 +17,8 @@ for SCENE in "${SCENES[@]}"; do
         --dataset-root "${CRABCITY_ROOT}" \
         --initial-checkpoint "${CHECKPOINT_ROOT}/${SCENE}/initial_100k/iteration_99997" \
         --output-dir "${OUTPUT_ROOT}/${SCENE}_continual_30k" \
-        --fisher-lambda-stab 0.80 \
         --enable-chrono-solar \
         --total-budget 30000 \
-        --base-percent 25.0 \
         --gpu "${GPU}"
 
     python scripts/evaluate_suite.py \

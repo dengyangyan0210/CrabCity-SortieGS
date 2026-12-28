@@ -12,84 +12,53 @@
   </p>
 </div>
 
----
+## Access
 
+Request access on this page and wait for manual approval. The [model repository](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints) has its own approval process. See the [code and commands](https://github.com/dengyangyan0210/CrabCity-ContinualGS) for installation, downloads and evaluation.
 
-This document specifies the exact directory layout, `.ply`-only Airborne LiDAR ground-truth convention, checkpoint tensor format, and direct Hugging Face Hub upload/download workflow for the **CrabCity** 6-scene continual 3DGS benchmark (`17.30 GiB` total dataset + `12` pre-trained checkpoints).
+The six scenes are `Gymnasium`, `OfficeBuilding`, `Residentialbuilding`, `campus`, `park` and `forest`. The [benchmark manifest](https://github.com/dengyangyan0210/CrabCity-ContinualGS/blob/main/configs/crabcity_benchmark_manifest.json) records train/evaluation counts, scene tolerances and 8-D Bi-Dir NSP-Net results. The six-scene mean full-scene Mesh F1 is **46.22%**. The updated Gymnasium checkpoint has **26,541,693 Gaussians** and **57.18% full-scene Mesh F1**.
 
-- **GitHub Code Repository**: [https://github.com/dengyangyan0210/CrabCity-ContinualGS](https://github.com/dengyangyan0210/CrabCity-ContinualGS)
-- **Hugging Face Dataset Hub**: [https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS)
-- **Hugging Face Checkpoints Hub**: [https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints)
-
----
-
-## 1. Dataset Directory Layout (`$CRABCITY_ROOT`, `17.30 GiB` Total)
-
-For privacy and compact distribution, **only the pre-aligned local-metric `.ply` surface point cloud (`0.35 m` voxel-downsampled, `x/y/z` coordinates only)** is released for Airborne LiDAR ground truth—raw survey `.las` files and redundant per-view depth caches are excluded.
+## Scene layout
 
 ```text
-data/CrabCity/
-└── <Scene>/
-    ├── dataset/
-    │   ├── aligned_source/
-    │   │   └── sparse/0/                        # Jointly registered COLMAP pinhole model (cameras.bin, images.bin, points3D.bin)
-    │   └── images_4/                            # 4x downsampled undistorted UAV RGB imagery (packed as <Scene>_images_4.tar on HF)
-    ├── lidar_gt/
-    │   ├── <Scene>_lidar_gt_035m_sfm.ply        # Metric Airborne LiDAR GT point cloud (.ply) pre-aligned to aligned_source (T = I)
-    │   ├── full_scene_crop.json                 # Official full-scene SelectionPolygonVolume
-    │   └── update_roi_crop.json                 # Official Update-ROI SelectionPolygonVolume (also in configs/update_roi_crops/)
-    ├── manifests/
-    │   ├── base_gauu_ratio01/                   # Initial historical sortie split (train.txt, eval.txt)
-    │   └── update_gauu_ratio01_citygsmvs_100k_v2/
-    │       ├── base_train.txt                   # Historical training views (B_train)
-    │       ├── update_train.txt                 # New incremental sortie training views (U_train)
-    │       ├── base_eval.txt                    # Quarantined historical test views (B_eval, 10% hold-out)
-    │       ├── update_eval.txt                  # Quarantined incremental test views (U_eval, 10% hold-out)
-    │       └── eval.txt                         # Union of base_eval.txt + update_eval.txt
-    └── coverage_masks/                          # Pixel-level Shared / New_Pure / New_Weak masks (.npz) for U_eval
+<scene>/
+  dataset/
+    <scene>_images_4.tar                 Extract inside dataset/ to create images_4/
+    aligned_source/sparse/0/             COLMAP intrinsics and poses
+  manifests/
+    base_gauu_ratio01/
+    update_gauu_ratio01_citygsmvs_100k_v2/
+      base_train.txt, update_train.txt, joint_train.txt
+      base_eval.txt, update_eval.txt, eval.txt
+  training/
+    seeds.ply                            300,000 depth-guided seeds
+    tracks/images.bin                    Training-only joint point observations
+    multi_view_joint.json                Training-only neighbour lists
+    scales.json                          Monocular depth scale and offset records
+    depth_priors.npz                     Modulated FP16 inverse depths by image stem
+  coverage_masks/masks/<stem>.npz         UPDATE evaluation regions
+  lidar_gt/
+    <scene>_lidar_gt_035m_sfm.ply         Pre-aligned 0.35 m LiDAR surface
+    full_scene_crop.json
+    update_roi_crop.json
 ```
 
-### Coordinate & Metric Evaluation Convention (`T = I`)
-All COLMAP camera poses in `dataset/aligned_source/sparse/0` and `<Scene>_lidar_gt_035m_sfm.ply` share the **exact same pre-aligned metric coordinate frame** (`T = I_4`, unit scale `1.0`). Zero post-hoc ICP registration is applied during 3D Mesh `Precision / Recall / F1` evaluation.
+The loader reconstructs FP16 inverse depths losslessly by cumulatively summing the stored unsigned 16-bit differences along each row and reinterpreting the result as FP16. Training uses the joint observation file for co-visibility and the aligned COLMAP model for camera poses. The masks are used only for held-out RGB and optional depth scoring.
 
----
-
-## 2. Pre-Trained Checkpoint Format (`$CHECKPOINT_ROOT`)
+## Checkpoints
 
 ```text
-checkpoints/
-└── <Scene>/
-    ├── initial_100k/
-    │   └── iteration_99997/                     # Initial 100k Base 3DGS model (xyz.pt, opacity.pt, scaling.pt, rotation.pt, parameters.pt)
-    └── continual_30k/
-        ├── saved_tensors_pre_mutation/
-        │   └── iteration_29997/                 # Updated 30k 3DGS geometry + purified shared base colors f_0
-        ├── chrono_solar_pyramid.pt              # Sortie-segmented dual-scale (2.5m + 0.35m) surface-voxel appearance grids & W_v
-        └── chrono_mm_stats.json                 # Phase-II MM convergence log
+<scene>/
+  initial_100k/iteration_99997/
+  continual_30k/
+    saved_tensors_pre_mutation/iteration_29997/
+    plasticity_net.pt                    Learned 8-D gate, configuration and diagnostics
+    chrono_solar_pyramid.pt
+    chrono_mm_stats.json
 ```
 
----
+Each iteration directory contains `xyz.pt`, `opacity.pt`, `rotation.pt`, `scaling.pt` and `parameters.pt`. Keep the updated tensors and appearance pyramid from the same release. Verify both downloads with `python scripts/package_and_verify_release.py --mode verify --scenes Gymnasium` after extracting the RGB archive.
 
-## 3. Direct Resumable Upload to Hugging Face Hub (Maintainer Guide)
+## Evaluation
 
-`scripts/upload_to_huggingface.py` streams `.ply` LiDAR GT files, COLMAP models, and `.pt` checkpoints **directly from disk to Hugging Face LFS without duplicating 100+ GiB of staging tarballs** (only packing `<Scene>_images_4.tar` one scene at a time in `/tmp`, requiring `< 2.5 GiB` peak temporary disk space):
-
-```bash
-# Step 1: Authenticate with a Hugging Face Write Token (https://huggingface.co/settings/tokens)
-huggingface-cli login
-# (or export HF_TOKEN="hf_xxxxxxxxxxxxxxxxxxxxxxxxx")
-
-# Step 2: Dry-run audit (verifies all 6 scenes' RGB/SfM, .ply LiDAR GT, and 12 checkpoints, 0 network writes)
-python scripts/upload_to_huggingface.py --dry-run \
-    --local-ssd-root /path/to/Crabcity_s
-
-# Step 3A: Upload all 6 scenes' Dataset (RGB + SfM + .ply LiDAR GT ONLY = 17.30 GiB total)
-python scripts/upload_to_huggingface.py --target dataset \
-    --local-ssd-root /path/to/Crabcity_s \
-    --hf-dataset-repo yangyan0210/CrabCity-ContinualGS
-
-# Step 3B: Upload all 12 Pre-Trained Checkpoints (Initial 100k + Continual Full 30k)
-python scripts/upload_to_huggingface.py --target checkpoints \
-    --local-ssd-root /path/to/Crabcity_s \
-    --hf-models-repo yangyan0210/CrabCity-ContinualGS-Checkpoints
-```
+The full-scene mesh score uses native coordinates with no registration. The Update-ROI column uses separate even surface sampling and three-stage similarity ICP. Both apply the same scene-specific tolerance. The LiDAR release includes the downsampled geometry and crop files only. Raw survey files and per-view LiDAR depth maps are excluded. The public default reports RGB and mesh scores. Depth MAE additionally requires the original per-view depth maps.

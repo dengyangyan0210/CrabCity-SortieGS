@@ -36,6 +36,7 @@ from pathlib import Path
 from plyfile import PlyData, PlyElement
 from utils.sh_utils import SH2RGB
 from utils.graphics_utils import BasicPointCloud
+from utils.dataset_splits import citygs_split_indices_from_names
 import torch
 
 
@@ -48,10 +49,13 @@ class CameraInfo(NamedTuple):
     image: np.array
     image_path: str
     image_name: str
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    depth_params: dict | None
     width: int
     height: int
-    cx: float = None
-    cy: float = None
 
 
 class SceneInfo(NamedTuple):
@@ -86,49 +90,57 @@ def getNerfppNorm(cam_info):
     return {"translate": translate, "radius": radius}
 
 
-def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
+def readColmapCameras(
+    cam_extrinsics,
+    cam_intrinsics,
+    images_folder,
+    depths_params=None,
+    camera_keys=None,
+):
     args = utils.get_args()
     cam_infos = []
     utils.print_rank_0("Loading cameras from disk...")
+    if camera_keys is None:
+        camera_keys = cam_extrinsics
     for idx, key in tqdm(
-        enumerate(cam_extrinsics),
+        enumerate(camera_keys),
         total=len(cam_extrinsics),
     ):
 
         extr = cam_extrinsics[key]
         intr = cam_intrinsics[extr.camera_id]
-        intr_height = intr.height
-        intr_width = intr.width
+        calibration_height = intr.height
+        calibration_width = intr.width
+        height = calibration_height
+        width = calibration_width
 
         uid = intr.id
         R = np.transpose(qvec2rotmat(extr.qvec))
         T = np.array(extr.tvec)
 
-        if intr.model in ("SIMPLE_PINHOLE", "SIMPLE_RADIAL"):
+        if intr.model == "SIMPLE_PINHOLE":
             focal_length_x = intr.params[0]
-            cx = intr.params[1]
-            cy = intr.params[2]
-            FovY = focal2fov(focal_length_x, intr_height)
-            FovX = focal2fov(focal_length_x, intr_width)
+            focal_length_y = focal_length_x
+            principal_x, principal_y = intr.params[1], intr.params[2]
+            FovY = focal2fov(focal_length_x, height)
+            FovX = focal2fov(focal_length_x, width)
         elif intr.model == "PINHOLE":
             focal_length_x = intr.params[0]
             focal_length_y = intr.params[1]
-            cx = intr.params[2]
-            cy = intr.params[3]
-            FovY = focal2fov(focal_length_y, intr_height)
-            FovX = focal2fov(focal_length_x, intr_width)
+            principal_x, principal_y = intr.params[2], intr.params[3]
+            FovY = focal2fov(focal_length_y, height)
+            FovX = focal2fov(focal_length_x, width)
         elif intr.model == "OPENCV":
             # we're ignoring the 4 distortion
             focal_length_x = intr.params[0]
             focal_length_y = intr.params[1]
-            cx = intr.params[2]
-            cy = intr.params[3]
-            FovY = focal2fov(focal_length_y, intr_height)
-            FovX = focal2fov(focal_length_x, intr_width)
+            principal_x, principal_y = intr.params[2], intr.params[3]
+            FovY = focal2fov(focal_length_y, height)
+            FovX = focal2fov(focal_length_x, width)
         else:
             assert (
                 False
-            ), "Colmap camera model not handled: only PINHOLE, SIMPLE_PINHOLE, SIMPLE_RADIAL, or OPENCV cameras supported!"
+            ), "Colmap camera model not handled: only undistorted datasets (PINHOLE or SIMPLE_PINHOLE cameras) supported!"
 
         image_path = os.path.join(images_folder, os.path.basename(extr.name))
         image_name = os.path.basename(image_path).split(".")[0]
@@ -136,8 +148,12 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
             image_path
         )  # this is a lazy load, the image is not loaded yet
         width, height = image.size
-        cx *= width / intr_width
-        cy *= height / intr_height
+        scale_x, scale_y = width / calibration_width, height / calibration_height
+        focal_length_x *= scale_x
+        focal_length_y *= scale_y
+        principal_x *= scale_x
+        principal_y *= scale_y
+        depth_params = depths_params.get(image_name) if depths_params is not None else None
 
         cam_info = CameraInfo(
             uid=uid,
@@ -148,10 +164,13 @@ def readColmapCameras(cam_extrinsics, cam_intrinsics, images_folder):
             image=None,
             image_path=image_path,
             image_name=image_name,
+            fx=float(focal_length_x),
+            fy=float(focal_length_y),
+            cx=float(principal_x),
+            cy=float(principal_y),
+            depth_params=depth_params,
             width=width,
             height=height,
-            cx=cx,
-            cy=cy,
         )
 
         # release memory
@@ -205,7 +224,16 @@ def storePly(path, xyz, rgb):
     ply_data.write(path)
 
 
-def readColmapSceneInfo(path, images, eval, llffhold=10, eval_list=""):
+def readColmapSceneInfo(
+    path,
+    images,
+    eval,
+    llffhold=10,
+    split_mode="auto",
+    eval_image_select_mode="step",
+    eval_ratio=0.01,
+    eval_image_list="",
+):
     try:
         cameras_extrinsic_file = os.path.join(path, "sparse/0", "images.bin")
         cameras_intrinsic_file = os.path.join(path, "sparse/0", "cameras.bin")
@@ -218,64 +246,62 @@ def readColmapSceneInfo(path, images, eval, llffhold=10, eval_list=""):
         cam_intrinsics = read_intrinsics_text(cameras_intrinsic_file)
 
     reading_dir = "images" if images == None else images
+    depths_params = None
+    depth_params_path = os.path.join(path, "sparse/0", "depth_params.json")
+    if os.path.isfile(depth_params_path):
+        with open(depth_params_path, "r", encoding="utf-8") as handle:
+            depths_params = json.load(handle)
+        positive_scales = [value["scale"] for value in depths_params.values() if value.get("scale", 0) > 0]
+        median_scale = float(np.median(positive_scales)) if positive_scales else 0.0
+        for value in depths_params.values():
+            value["med_scale"] = median_scale
+    citygs_compatible_split = split_mode != "auto"
+    camera_keys = sorted(cam_extrinsics) if citygs_compatible_split else None
     cam_infos_unsorted = readColmapCameras(
         cam_extrinsics=cam_extrinsics,
         cam_intrinsics=cam_intrinsics,
         images_folder=os.path.join(path, reading_dir),
+        depths_params=depths_params,
+        camera_keys=camera_keys,
     )
-    cam_infos = sorted(cam_infos_unsorted.copy(), key=lambda x: x.image_name)
+    # CityGaussianV2 applies its split after ordering by COLMAP image id. Keep
+    # the original filename ordering only for CLM-GS's legacy auto mode.
+    cam_infos = (
+        cam_infos_unsorted
+        if citygs_compatible_split
+        else sorted(cam_infos_unsorted.copy(), key=lambda x: x.image_name)
+    )
 
-    if eval:
-        if eval_list:
-            with open(eval_list, "r", encoding="utf-8") as file:
-                eval_names = [line.strip() for line in file]
-            if not eval_names or any(not name for name in eval_names):
-                raise ValueError(f"Eval list is empty or contains blank lines: {eval_list}")
-            if len(eval_names) != len(set(eval_names)):
-                raise ValueError(f"Eval list contains duplicate image names: {eval_list}")
-
-            registered_names = {
-                os.path.basename(camera.image_path) for camera in cam_infos
-            }
-            missing = sorted(set(eval_names) - registered_names)
-            if missing:
-                raise ValueError(
-                    f"Eval list contains {len(missing)} images absent from COLMAP: {missing}"
-                )
-            if len(eval_names) >= len(cam_infos):
-                raise ValueError("Eval list must leave at least one training image")
-
-            eval_name_set = set(eval_names)
-            train_cam_infos = [
-                camera
-                for camera in cam_infos
-                if os.path.basename(camera.image_path) not in eval_name_set
-            ]
-            test_cam_infos = [
-                camera
-                for camera in cam_infos
-                if os.path.basename(camera.image_path) in eval_name_set
-            ]
-            if len(test_cam_infos) != len(eval_names):
-                raise ValueError(
-                    "Eval list names are ambiguous among registered image basenames"
-                )
-            print(
-                f"Using explicit eval list '{eval_list}': "
-                f"{len(train_cam_infos)} train / {len(test_cam_infos)} val"
-            )
-        else:
-            if llffhold <= 0:
-                raise ValueError("llffhold must be positive")
-            train_cam_infos = [
-                c for idx, c in enumerate(cam_infos) if idx % llffhold != 0
-            ]
-            test_cam_infos = [
-                c for idx, c in enumerate(cam_infos) if idx % llffhold == 0
-            ]
+    if citygs_compatible_split:
+        train_indices, test_indices = citygs_split_indices_from_names(
+            [camera.image_name for camera in cam_infos],
+            split_mode=split_mode,
+            eval_image_select_mode=eval_image_select_mode,
+            eval_step=llffhold,
+            eval_ratio=eval_ratio,
+            eval_image_list=eval_image_list,
+            source_path=path,
+        )
+        train_cam_infos = [cam_infos[index] for index in train_indices]
+        # Reconstruction mode trains on every image. Its sampled validation
+        # subset is intentionally not exposed because args.eval is disabled.
+        test_cam_infos = (
+            [cam_infos[index] for index in test_indices]
+            if split_mode == "experiment"
+            else []
+        )
+        utils.print_rank_0(
+            "COLMAP split: "
+            f"mode={split_mode}, eval_select={eval_image_select_mode}, "
+            f"eval_ratio={eval_ratio}, eval_image_list={eval_image_list or '-'}, "
+            "order=colmap_image_id, "
+            f"all={len(cam_infos)}, train={len(train_cam_infos)}, "
+            f"val={len(test_cam_infos)}"
+        )
+    elif eval:
+        train_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold != 0]
+        test_cam_infos = [c for idx, c in enumerate(cam_infos) if idx % llffhold == 0]
     else:
-        if eval_list:
-            raise ValueError("--eval_list requires --eval")
         train_cam_infos = cam_infos
         test_cam_infos = []
 
@@ -422,10 +448,13 @@ def readCamerasFromTransformsCity(
             fovy = focal2fov(fov2focal(fovx, image.size[0]), image.size[1])
             FovY = fovy
             FovX = fovx
+            fx = fov2focal(FovX, image.size[0])
+            fy = fov2focal(FovY, image.size[1])
         else:
             # given focal in pixel unit
-            FovY = focal2fov(frame["fl_y"], image.size[1])
-            FovX = focal2fov(frame["fl_x"], image.size[0])
+            fx, fy = float(frame["fl_x"]), float(frame["fl_y"])
+            FovY = focal2fov(fy, image.size[1])
+            FovX = focal2fov(fx, image.size[0])
 
         cam_infos.append(
             CameraInfo(
@@ -437,6 +466,11 @@ def readCamerasFromTransformsCity(
                 image=None,
                 image_path=image_path,
                 image_name=image_name,
+                fx=float(fx),
+                fy=float(fy),
+                cx=float(frame.get("cx", image.size[0] / 2.0)),
+                cy=float(frame.get("cy", image.size[1] / 2.0)),
+                depth_params=None,
                 width=image.size[0],
                 height=image.size[1],
             )
@@ -492,6 +526,8 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
             fovy = focal2fov(fov2focal(fovx, image.size[0]), image.size[1])
             FovY = fovy
             FovX = fovx
+            fx = fov2focal(FovX, image.size[0])
+            fy = fov2focal(FovY, image.size[1])
 
             cam_infos.append(
                 CameraInfo(
@@ -503,6 +539,11 @@ def readCamerasFromTransforms(path, transformsfile, white_background, extension=
                     image=image,
                     image_path=image_path,
                     image_name=image_name,
+                    fx=float(fx),
+                    fy=float(fy),
+                    cx=float(image.size[0] / 2.0),
+                    cy=float(image.size[1] / 2.0),
+                    depth_params=None,
                     width=image.size[0],
                     height=image.size[1],
                 )

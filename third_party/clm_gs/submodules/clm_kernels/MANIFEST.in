@@ -1,0 +1,2 @@
+include *.h
+recursive-include third_party/glm/glm *.h *.hpp *.inl

@@ -73,16 +73,12 @@ def loadCam(args, id, cam_info, decompressed_image=None, return_image=False):
         gt_alpha_mask=loaded_mask,
         image_name=cam_info.image_name,
         uid=id,
-        cx=(
-            None
-            if cam_info.cx is None
-            else cam_info.cx * gt_image.shape[2] / cam_info.width
-        ),
-        cy=(
-            None
-            if cam_info.cy is None
-            else cam_info.cy * gt_image.shape[1] / cam_info.height
-        ),
+        fx=cam_info.fx,
+        fy=cam_info.fy,
+        cx=cam_info.cx,
+        cy=cam_info.cy,
+        image_path=cam_info.image_path,
+        depth_params=cam_info.depth_params,
     )
 
 
@@ -136,9 +132,13 @@ def loadCam_raw_from_disk(args, id, cam_info, to_gpu=False):
         gt_alpha_mask=None,
         image_name=cam_info.image_name,
         uid=id,
-        offload=True,
+        fx=cam_info.fx,
+        fy=cam_info.fy,
         cx=cam_info.cx,
         cy=cam_info.cy,
+        image_path=cam_info.image_path,
+        depth_params=cam_info.depth_params,
+        offload=True,
     )
 
 
@@ -376,6 +376,7 @@ def cameraList_from_camInfos(cam_infos, args):
 
 
 def camera_to_JSON(id, camera: Camera):
+    mode = getattr(get_args(), "camera_intrinsics_mode", "centered")
     Rt = np.zeros((4, 4))
     Rt[:3, :3] = camera.R.transpose()
     Rt[:3, 3] = camera.T
@@ -392,9 +393,10 @@ def camera_to_JSON(id, camera: Camera):
         "height": camera.height,
         "position": pos.tolist(),
         "rotation": serializable_array_2d,
-        "fy": fov2focal(camera.FovY, camera.height),
-        "fx": fov2focal(camera.FovX, camera.width),
-        "cx": camera.cx,
-        "cy": camera.cy,
+        "fy": float(camera.fy) if mode == "colmap" else fov2focal(camera.FovY, camera.height),
+        "fx": float(camera.fx) if mode == "colmap" else fov2focal(camera.FovX, camera.width),
+        "cx": float(camera.cx) if mode == "colmap" else camera.width / 2.0,
+        "cy": float(camera.cy) if mode == "colmap" else camera.height / 2.0,
+        "camera_intrinsics_mode": mode,
     }
     return camera_entry

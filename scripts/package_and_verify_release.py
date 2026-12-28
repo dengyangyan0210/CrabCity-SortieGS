@@ -5,40 +5,26 @@ for the 6-scene `CrabCity` continual 3DGS benchmark.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import tarfile
+import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = REPO_ROOT / "configs/crabcity_benchmark_manifest.json"
 
-LOCAL_SLUG_MAP = {
-    "Gymnasium": ("citygs_mvs_gymnasium_100k_scratch_v2", "combine_row4_fisher_nsp_l080_stitch_b_chrono"),
-    "OfficeBuilding": ("citygs_mvs_officebuilding_100k_pipeline_v1", "combine_row4_nsp_v2_stitch_b_chrono"),
-    "Residentialbuilding": ("citygs_mvs_residentialbuilding_100k_pipeline_v1", "combine_row4_nsp_v2_stitch_b_chrono"),
-    "campus": ("citygs_mvs_campus_100k_pipeline_v1", "combine_row4_nsp_v2_stitch_b_chrono"),
-    "park": ("citygs_mvs_park_100k_pipeline_v1", "combine_row4_nsp_v2_stitch_b_chrono"),
-    "forest": ("citygs_mvs_forest_100k_pipeline_v1", "combine_row4_nsp_v2_stitch_b_chrono"),
-}
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+from release_files import CHECKPOINTS, scene_inputs, LOCAL_CKPT_SLUGS as LOCAL_SLUG_MAP, check_files, sha256_file
 
 
 def check_tensor_dir(ckpt_dir: Path) -> tuple[bool, str]:
     if not ckpt_dir.is_dir():
         return False, f"missing directory: {ckpt_dir}"
     files = {p.name for p in ckpt_dir.iterdir()}
-    required_any = {"xyz.pt", "means.pt"}
-    if not (files & required_any) and not any(fn.endswith(".pt") for fn in files):
-        return False, f"no .pt tensors in {ckpt_dir}"
+    missing = {"xyz.pt", "opacity.pt", "rotation.pt", "scaling.pt", "parameters.pt"} - files
+    if missing:
+        return False, f"missing {sorted(missing)} in {ckpt_dir}"
     return True, f"OK ({len(files)} files)"
 
 
@@ -51,9 +37,27 @@ def run_verify(dataset_root: Path, checkpoint_root: Path, scenes: list[str]) -> 
         sdir = dataset_root / sc
         aligned = sdir / "dataset/aligned_source/sparse/0"
         imgs = sdir / "dataset/images_4"
-        n_imgs = len(list(imgs.glob("*"))) if imgs.is_dir() else 0
+        n_imgs = sum(f.is_file() and not f.name.startswith(".") for f in imgs.glob("*"))
         expected_imgs = int(spec["splits"]["total_images"])
-        ok_ds = aligned.is_dir() and n_imgs == expected_imgs
+        proto = sdir / "manifests/update_gauu_ratio01_citygsmvs_100k_v2"
+        required = [aligned / f"{n}.bin" for n in ("cameras", "images", "points3D")]
+        required += [proto / f"{n}.txt" for n in ("joint_train", "base_train", "update_train", "eval", "base_eval", "update_eval")]
+        required += [sdir / "lidar_gt" / name for name in
+                     (f"{sc}_lidar_gt_035m_sfm.ply", "full_scene_crop.json", "update_roi_crop.json")]
+        errors = [f"missing {f}" for f in required if not f.is_file()]
+        if not errors:
+            for part, count in spec["splits"].items():
+                if part == "total_images":
+                    continue
+                names = (proto / f"{part}.txt").read_text().splitlines()
+                if len(set(names)) != count or len(names) != count or not all((imgs / n).is_file() for n in names):
+                    errors.append(f"invalid {part} list or missing images")
+        if (proto / "update_eval.txt").is_file():
+            errors += check_files(dataset_root, sc, scene_inputs(sc, proto / "update_eval.txt"))
+        errors += check_files(checkpoint_root, sc, CHECKPOINTS)
+        for error in errors:
+            print(f"[{sc}] {error}")
+        ok_ds = not errors and n_imgs == expected_imgs
         print(f"[{sc}] Dataset: aligned={aligned.is_dir()}, images={n_imgs}/{expected_imgs} -> {'OK' if ok_ds else 'MISSING'}")
         if not ok_ds:
             failures += 1
@@ -88,14 +92,14 @@ def run_inspect(local_ssd_root: Path, scenes: list[str]) -> int:
 
 def make_tar(out_tar: Path, arc_items: list[tuple[Path, str]]) -> str:
     out_tar.parent.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(out_tar, "w:gz", compresslevel=3) as tf:
+    with tarfile.open(out_tar, "w:gz", compresslevel=3, dereference=True) as tf:
         for src, arcname in arc_items:
             if src.exists():
                 tf.add(src, arcname=arcname, recursive=True)
     return sha256_file(out_tar)
 
 
-def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str]) -> int:
+def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str], inputs_root: Path) -> int:
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     by_name = {s["name"]: s for s in manifest["scenes"]}
     checksums: list[str] = []
@@ -104,7 +108,10 @@ def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str]) -> int:
         spec = by_name[sc]
         init_slug, row4_slug = LOCAL_SLUG_MAP[sc]
         sdir = local_ssd_root / sc
-        arcs = spec["archive_names"]
+        inputs = scene_inputs(sc, sdir / "manifests/update_gauu_ratio01_citygsmvs_100k_v2/update_eval.txt")
+        errors = check_files(inputs_root, sc, inputs)
+        if errors:
+            raise ValueError(errors[0])
 
         # 1. RGB + SfM + Manifests archive
         t_rgb = out_dir / "dataset" / sc / f"{sc}_rgb_sfm.tar.gz"
@@ -112,7 +119,8 @@ def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str]) -> int:
         h1 = make_tar(
             t_rgb,
             [
-                (sdir / "dataset/aligned_source", f"{sc}/dataset/aligned_source"),
+                (sdir / "dataset/aligned_source/sparse/0", f"{sc}/dataset/aligned_source/sparse/0"),
+                *((inputs_root / name, name) for name in inputs),
                 (sdir / "dataset/images_4", f"{sc}/dataset/images_4"),
                 (sdir / "manifests/base_gauu_ratio01", f"{sc}/manifests/base_gauu_ratio01"),
                 (sdir / "manifests/update_gauu_ratio01_citygsmvs_100k_v2", f"{sc}/manifests/update_gauu_ratio01_citygsmvs_100k_v2"),
@@ -150,6 +158,7 @@ def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str]) -> int:
             [
                 (row4_dir / "saved_tensors_pre_mutation/iteration_29997", f"{sc}/continual_30k/saved_tensors_pre_mutation/iteration_29997"),
                 (row4_dir / "chrono_solar_pyramid.pt", f"{sc}/continual_30k/chrono_solar_pyramid.pt"),
+                (row4_dir.parent / "combine_row3b_nsp_v2_stitch_b/plasticity_net.pt", f"{sc}/continual_30k/plasticity_net.pt"),
                 (row4_dir / "chrono_mm_stats.json", f"{sc}/continual_30k/chrono_mm_stats.json"),
             ],
         )
@@ -173,12 +182,13 @@ def main() -> int:
         nargs="+",
         default=["Gymnasium", "OfficeBuilding", "Residentialbuilding", "campus", "park", "forest"],
     )
+    p.add_argument("--release-inputs-root", type=Path, help="Prepared scene training/ and coverage_masks/ directories")
     args = p.parse_args()
     if args.mode == "verify":
         return run_verify(args.dataset_root, args.checkpoint_root, args.scenes)
     if args.mode == "inspect":
         return run_inspect(args.local_ssd_root, args.scenes)
-    return run_package(args.local_ssd_root, args.out_dir, args.scenes)
+    return run_package(args.local_ssd_root, args.out_dir, args.scenes, args.release_inputs_root or args.local_ssd_root)
 
 
 if __name__ == "__main__":

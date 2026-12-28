@@ -10,6 +10,7 @@ from gsplat import (
     isect_offset_encode,
     rasterize_to_pixels,
 )
+from citygsmvs.rendering import minimal_auxiliary_package, render_auxiliary_maps
 
 LAMBDA_DSSIM = 0.2  # Loss weight for SSIM
 TILE_SIZE = 16
@@ -115,7 +116,9 @@ def pipeline_forward_one_step(
     background,
     pipe_args,
     eval=False,
-    geometry_supervisor=None,
+    citygsmvs_runtime=None,
+    render_range=False,
+    render_plane_depth=False,
 ):
     MICRO_BATCH_SIZE = 1  # NOTE: microbatch here only contains one camera.
     image_width = int(utils.get_img_width())
@@ -175,14 +178,29 @@ def pipeline_forward_one_step(
         isect_ids, MICRO_BATCH_SIZE, tile_width, tile_height
     )  # (MICRO_BATCH_SIZE, tile_height, tile_width)
 
-    # Rasterize to pixels. batched_rendered_image: (MICRO_BATCH_SIZE, image_height, image_width, 3)
+    # The ordinary training path rasterizes RGB only. Diagnostic geometry probes
+    # additionally request expected camera-axis depth (z) and camera-to-Gaussian
+    # range. Both are appended as feature channels so RGB and geometry use the
+    # exact same alpha-compositing traversal and visibility decisions.
+    raster_colors = batched_colors
+    if render_range:
+        batched_ranges = torch.linalg.vector_norm(dirs, dim=-1, keepdim=True)
+        raster_colors = torch.cat(
+            (batched_colors, batched_depths.unsqueeze(-1), batched_ranges), dim=-1
+        )
+
+    # Rasterize to pixels. rendered_channels is (B, H, W, 3 or 5).
     backgrounds = (
         background.repeat(MICRO_BATCH_SIZE, 1) if background is not None else None
     )
-    rendered_image, _ = rasterize_to_pixels(
+    if backgrounds is not None and render_range:
+        backgrounds = torch.cat(
+            (backgrounds, backgrounds.new_zeros((MICRO_BATCH_SIZE, 2))), dim=-1
+        )
+    rendered_channels, rendered_alpha = rasterize_to_pixels(
         means2d=batched_means2D,
         conics=batched_conics,
-        colors=batched_colors,
+        colors=raster_colors,
         opacities=batched_opacities,
         image_width=image_width,
         image_height=image_height,
@@ -192,14 +210,115 @@ def pipeline_forward_one_step(
         backgrounds=backgrounds,
     )
 
-    rendered_image = rendered_image.squeeze(0).permute(2, 0, 1).contiguous()
-
-    result = rendered_image, batched_means2D, batched_radiis
-    if geometry_supervisor is not None:
-        geometry_loss = geometry_supervisor.render_loss(
-            camera, filtered_xyz_gpu, filtered_scaling_gpu, filtered_rotation_gpu,
-            filtered_opacity_gpu, K, batched_means2D, batched_radiis, batched_conics,
-            isect_offsets, flatten_ids, image_width, image_height, TILE_SIZE,
+    rendered_image = (
+        rendered_channels[..., :3].squeeze(0).permute(2, 0, 1).contiguous()
+    )
+    expected_depth_z = None
+    expected_range = None
+    rendered_alpha_chw = None
+    if render_range:
+        accumulated_depth_z = rendered_channels[..., 3:4]
+        accumulated_range = rendered_channels[..., 4:5]
+        valid = rendered_alpha > 1e-6
+        expected_depth_z = torch.where(
+            valid,
+            accumulated_depth_z / rendered_alpha.clamp_min(1e-6),
+            torch.zeros_like(accumulated_depth_z),
         )
-        result += (geometry_loss,)
-    return result
+        expected_range = torch.where(
+            valid,
+            accumulated_range / rendered_alpha.clamp_min(1e-6),
+            torch.zeros_like(accumulated_range),
+        )
+        expected_depth_z = (
+            expected_depth_z.squeeze(0).permute(2, 0, 1).contiguous()
+        )
+        expected_range = expected_range.squeeze(0).permute(2, 0, 1).contiguous()
+        rendered_alpha_chw = rendered_alpha.squeeze(0).permute(2, 0, 1).contiguous()
+    render_package = None
+    if render_plane_depth or (citygsmvs_runtime is not None and not eval):
+        if render_plane_depth or citygsmvs_runtime.needs_auxiliary(camera):
+            render_package = render_auxiliary_maps(
+                filtered_xyz_gpu,
+                filtered_scaling_gpu,
+                filtered_rotation_gpu,
+                batched_opacities,
+                camera,
+                batched_means2D,
+                batched_radiis,
+                batched_depths,
+                batched_conics,
+                isect_offsets,
+                flatten_ids,
+                image_width,
+                image_height,
+                TILE_SIZE,
+                render_top_depths=False if render_plane_depth else citygsmvs_runtime.needs_top_depths(camera),
+                top_k=8 if render_plane_depth else citygsmvs_runtime.args.citygsmvs_num_depth_samples,
+            )
+        else:
+            render_package = minimal_auxiliary_package(filtered_scaling_gpu, batched_radiis)
+    if render_range:
+        if render_package is None:
+            render_package = {}
+        render_package["expected_depth_z"] = expected_depth_z
+        render_package["expected_range"] = expected_range
+        render_package["rendered_alpha"] = rendered_alpha_chw
+
+    return rendered_image, batched_means2D, batched_radiis, render_package
+
+
+def pipeline_forward_geometry_one_step(
+    filtered_opacity_gpu,
+    filtered_scaling_gpu,
+    filtered_rotation_gpu,
+    filtered_xyz_gpu,
+    camera,
+):
+    """Render only the CityGSMVS plane maps for a no-grad source view."""
+    args = utils.get_args()
+    image_width, image_height = int(utils.get_img_width()), int(utils.get_img_height())
+    K = camera.create_k_on_gpu()
+    viewmat = camera.world_view_transform.transpose(0, 1)
+    radii, means2d, depths, conics, _ = fully_fused_projection(
+        means=filtered_xyz_gpu,
+        covars=None,
+        quats=filtered_rotation_gpu,
+        scales=filtered_scaling_gpu,
+        viewmats=viewmat.unsqueeze(0),
+        Ks=K.unsqueeze(0),
+        width=image_width,
+        height=image_height,
+        radius_clip=args.radius_clip,
+        packed=False,
+    )
+    tile_width = math.ceil(image_width / float(TILE_SIZE))
+    tile_height = math.ceil(image_height / float(TILE_SIZE))
+    _, isect_ids, flatten_ids = isect_tiles(
+        means2d=means2d,
+        radii=radii,
+        depths=depths,
+        tile_size=TILE_SIZE,
+        tile_width=tile_width,
+        tile_height=tile_height,
+        packed=False,
+    )
+    offsets = isect_offset_encode(isect_ids, 1, tile_width, tile_height)
+    del isect_ids, _
+    return render_auxiliary_maps(
+        filtered_xyz_gpu,
+        filtered_scaling_gpu,
+        filtered_rotation_gpu,
+        filtered_opacity_gpu.squeeze(1).unsqueeze(0),
+        camera,
+        means2d,
+        radii,
+        depths,
+        conics,
+        offsets,
+        flatten_ids,
+        image_width,
+        image_height,
+        TILE_SIZE,
+        render_top_depths=False,
+    )

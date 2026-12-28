@@ -80,6 +80,21 @@ def getProjectionMatrix(znear, zfar, fovX, fovY):
     return P
 
 
+def getProjectionMatrixFromIntrinsics(znear, zfar, fx, fy, cx, cy, width, height):
+    """Positive-Z projection matching u=fx*X/Z+cx, v=fy*Y/Z+cy.
+
+    Convert NDC to pixels with u=(ndc_x+1)*width/2 and likewise for v.
+    This is the same pixel calibration passed directly to gsplat as K.
+    """
+    P = torch.zeros(4, 4)
+    P[0, 0], P[1, 1] = 2.0 * fx / width, 2.0 * fy / height
+    P[0, 2], P[1, 2] = 2.0 * cx / width - 1.0, 2.0 * cy / height - 1.0
+    P[3, 2] = 1.0
+    P[2, 2] = zfar / (zfar - znear)
+    P[2, 3] = -(zfar * znear) / (zfar - znear)
+    return P
+
+
 def fov2focal(fov, pixels):
     return pixels / (2 * math.tan(fov / 2))
 

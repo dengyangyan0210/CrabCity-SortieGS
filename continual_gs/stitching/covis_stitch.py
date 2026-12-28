@@ -260,10 +260,7 @@ def make_covis_replay_plan(
     cache_dir: Path | None = None,
     preloaded_tracks: tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, set[int]]] | None = None,
 ) -> tuple[dict, dict]:
-    """Build a leakage-free 3D Co-Visibility-Prioritized Replay Plan with the EXACT same
-    `base` / `update` primary exposure quotas (`7,500` / `22,500`) and distinct-camera
-    batch structure as `base_sampling_tools.make_plan`.
-    """
+    """Build co-visibility replay with fixed primary quotas and distinct cameras per batch."""
     if base_quota_override is not None:
         base_quota = int(base_quota_override)
         if not 0 <= base_quota <= total_views:

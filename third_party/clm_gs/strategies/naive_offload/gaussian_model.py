@@ -163,7 +163,7 @@ class GaussianModelNaiveOffload(BaseGaussianModel):
                         + str(param_group["betas"])
                         + "\n"
                     )
-            elif training_args.lr_scale_mode == "accumu":
+            elif training_args.lr_scale_mode in ("accumu", "batch_mean"):
                 lr_scale = 1
             else:
                 assert (
@@ -182,16 +182,62 @@ class GaussianModelNaiveOffload(BaseGaussianModel):
             lr_delay_mult=training_args.position_lr_delay_mult,
             max_steps=training_args.position_lr_max_steps,
         )
+        self.xyz_second_stage_scheduler_args = None
+        second_stage_start = getattr(
+            training_args, "position_lr_second_stage_start", -1
+        )
+        if second_stage_start >= 0:
+            self.xyz_second_stage_scheduler_args = get_expon_lr_func(
+                lr_init=getattr(training_args, "position_lr_second_stage_init", 0.000064)
+                * self.spatial_lr_scale
+                * lr_scale
+                * args.lr_scale_pos_and_scale,
+                lr_final=getattr(training_args, "position_lr_second_stage_final", 0.00000064)
+                * self.spatial_lr_scale
+                * lr_scale
+                * args.lr_scale_pos_and_scale,
+                max_steps=getattr(
+                    training_args, "position_lr_second_stage_max_steps", 30_000
+                ),
+            )
+        self.position_lr_second_stage_start = second_stage_start
+        self.scaling_lr_second_stage = getattr(
+            training_args, "scaling_lr_second_stage", -1.0
+        )
+        if self.scaling_lr_second_stage > 0:
+            self.scaling_lr_second_stage *= (
+                lr_scale * args.lr_scale_pos_and_scale
+            )
+        self.optimizer_lr_scale = lr_scale
 
         utils.check_initial_gpu_memory_usage("after training_setup")
 
     def update_learning_rate(self, iteration):
         """Learning rate scheduling per step"""
+        second_stage = (
+            self.xyz_second_stage_scheduler_args is not None
+            and iteration >= self.position_lr_second_stage_start
+        )
         for param_group in self.optimizer.param_groups:
             if param_group["name"] == "xyz":
-                lr = self.xyz_scheduler_args(iteration)
+                if second_stage:
+                    lr = self.xyz_second_stage_scheduler_args(
+                        iteration - self.position_lr_second_stage_start
+                    )
+                else:
+                    lr = self.xyz_scheduler_args(iteration)
                 param_group["lr"] = lr
-                return lr
+            elif (
+                second_stage
+                and param_group["name"] == "scaling"
+                and self.scaling_lr_second_stage > 0
+            ):
+                param_group["lr"] = self.scaling_lr_second_stage
+        return next(
+            group["lr"]
+            for group in self.optimizer.param_groups
+            if group["name"] == "xyz"
+        )
 
     def save_tensors(self, parent_path):
 

@@ -10,6 +10,8 @@ from gsplat import (
 )
 from densification import update_densification_stats_baseline_accum_grads
 from strategies.base_engine import torch_compiled_loss
+from strategies.base_engine import pipeline_forward_geometry_one_step
+from citygsmvs.rendering import minimal_auxiliary_package, render_auxiliary_maps
 
 
 def baseline_accumGrads_micro_step(
@@ -23,7 +25,7 @@ def baseline_accumGrads_micro_step(
     background,
     mode="train",
     tile_size=16,
-    geometry_supervisor=None,
+    citygsmvs_runtime=None,
 ):
     args = utils.get_args()
     # Prepare camera param.
@@ -83,19 +85,35 @@ def baseline_accumGrads_micro_step(
         tile_size=tile_size,
         isect_offsets=isect_offsets,
         flatten_ids=flatten_ids,
-        backgrounds=background,
+        backgrounds=background.unsqueeze(0) if background is not None and background.ndim == 1 else background,
     )
     rendered_image = rendered_image.squeeze(0).permute(2, 0, 1).contiguous()
     gaussian_ids = None
+    render_package = None
+    if citygsmvs_runtime is not None and mode == "train":
+        if citygsmvs_runtime.needs_auxiliary(camera):
+            render_package = render_auxiliary_maps(
+                means3D,
+                scales,
+                rotations,
+                opacities.squeeze(1).unsqueeze(0),
+                camera,
+                means2D,
+                radiis,
+                depths,
+                conics,
+                isect_offsets,
+                flatten_ids,
+                image_width,
+                image_height,
+                tile_size,
+                render_top_depths=citygsmvs_runtime.needs_top_depths(camera),
+                top_k=citygsmvs_runtime.args.citygsmvs_num_depth_samples,
+            )
+        else:
+            render_package = minimal_auxiliary_package(scales, radiis)
 
-    result = rendered_image, means2D, radiis, gaussian_ids
-    if geometry_supervisor is not None:
-        geometry_loss = geometry_supervisor.render_loss(
-            camera, means3D, scales, rotations, opacities, K, means2D, radiis, conics,
-            isect_offsets, flatten_ids, image_width, image_height, tile_size,
-        )
-        result += (geometry_loss,)
-    return result
+    return rendered_image, means2D, radiis, gaussian_ids, render_package
 
 
 def baseline_accumGrads_impl(
@@ -105,7 +123,7 @@ def baseline_accumGrads_impl(
     background,
     scaling_modifier=1.0,
     sparse_adam=False,
-    geometry_supervisor=None,
+    citygsmvs_runtime=None,
 ):
     losses = []
 
@@ -130,17 +148,31 @@ def baseline_accumGrads_impl(
     for micro_idx, camera in enumerate(batched_cameras):
         torch.cuda.nvtx.range_push(f"micro idx {micro_idx}")
         torch.cuda.nvtx.range_push("forward")
-        forward_kwargs = ({"geometry_supervisor": geometry_supervisor}
-                          if geometry_supervisor is not None else {})
-        result = baseline_accumGrads_micro_step(
-            means3D, opacities, scales, rotations, shs, sh_degree, camera, background,
-            **forward_kwargs,
+        rendered_image, means2D, radiis, gaussian_ids, render_package = baseline_accumGrads_micro_step(
+            means3D,
+            opacities,
+            scales,
+            rotations,
+            shs,
+            sh_degree,
+            camera,
+            background,
+            citygsmvs_runtime=citygsmvs_runtime,
         )
-        rendered_image, means2D, radiis, gaussian_ids = result[:4]
         loss = torch_compiled_loss(rendered_image, camera.original_image)
-        if geometry_supervisor is not None:
-            loss = loss + result[4]
-        del result
+        nearest_package = None
+        if citygsmvs_runtime is not None:
+            nearest_camera = citygsmvs_runtime.ncc_camera(camera)
+            if nearest_camera is not None:
+                with torch.no_grad():
+                    nearest_package = pipeline_forward_geometry_one_step(
+                        opacities.detach(),
+                        scales.detach(),
+                        rotations.detach(),
+                        means3D.detach(),
+                        nearest_camera,
+                    )
+            loss = citygsmvs_runtime.loss(loss, render_package, nearest_package, camera)
         torch.cuda.nvtx.range_pop()
 
         torch.cuda.nvtx.range_push("backward")
@@ -168,7 +200,7 @@ def baseline_accumGrads_impl(
 
             torch.cuda.nvtx.range_pop()
 
-        del loss, rendered_image, means2D, radiis
+        del loss, rendered_image, means2D, radiis, render_package, nearest_package
 
         torch.cuda.nvtx.range_pop()
 

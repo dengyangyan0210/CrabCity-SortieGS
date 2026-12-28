@@ -8,7 +8,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from EVAL.evaluate_depth import read_names, sha256
+from continual_gs.utils.data_tools import read_names, sha256
 
 TENSORS = {"xyz": 3, "opacity": 1, "scaling": 3, "rotation": 4, "parameters": 48}
 

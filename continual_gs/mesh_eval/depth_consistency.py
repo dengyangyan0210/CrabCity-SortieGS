@@ -206,8 +206,6 @@ def fuse_with_consistency(render_depth, release_geometry, integrate, views, plan
     Disk use is one raw float32 map per required training view. At most a
     reference and one neighbour are loaded for the filter, plus bounded chunks.
     """
-    import torch
-    from geo_eval.citygaussian_mesh import StreamingMaps
     started = time.perf_counter()
     rows = []
     names = plan['depth_names']
@@ -234,9 +232,9 @@ def fuse_with_consistency(render_depth, release_geometry, integrate, views, plan
                 print(f"Depth consistency {index+1}/{len(plan['fusion_names'])}: {name}, "
                       f"valid={stats['input_valid_pixels']:,}->{stats['output_valid_pixels']:,}, "
                       f"retained={stats['retained_fraction']:.2%}", flush=True)
-            return torch.zeros((3, views[name]['height'], views[name]['width'])), depth
+            return depth
 
-        maps = StreamingMaps(render_filtered, len(plan['fusion_names']), lambda: None)
+        maps = (render_filtered(i) for i in range(len(plan['fusion_names'])))
         mesh = integrate(maps)
     if [row['name'] for row in rows] != plan['fusion_names']:
         raise ValueError('TSDF integrator did not consume every filtered training depth exactly once')

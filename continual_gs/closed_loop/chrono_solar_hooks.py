@@ -564,11 +564,6 @@ def run_phase2_chrono_mm_consolidation(
     Writes updated 5-tensor checkpoint into `final_snap_dir` and compact Chrono-Solar pyramid to `chrono_save_path`.
     """
     import shutil
-    import sys
-    root_dir = Path(__file__).resolve().parents[2]
-    for extra_p in (root_dir, root_dir / "preprocess/lidar_GT", root_dir / "comparisons/shared_checkpoint"):
-        if str(extra_p) not in sys.path:
-            sys.path.insert(0, str(extra_p))
     from gsplat import rasterization
     from continual_gs.utils.lidar_sfm import read_views
     from continual_gs.utils.protocol import load_raw_tensors
@@ -823,9 +818,7 @@ def run_phase2_chrono_mm_consolidation(
 
     # Write final 5-tensor checkpoint (`final_snap_dir`) with updated canonical `sh0_cur`!
     if final_snap_dir.resolve() != pre_snap_dir.resolve():
-        if final_snap_dir.exists():
-            shutil.rmtree(final_snap_dir)
-        final_snap_dir.mkdir(parents=True, exist_ok=True)
+        final_snap_dir.mkdir(parents=True, exist_ok=False)
         for pt_name in ("xyz.pt", "opacity.pt", "scaling.pt", "rotation.pt"):
             try:
                 os.link(pre_snap_dir / pt_name, final_snap_dir / pt_name)
@@ -833,12 +826,16 @@ def run_phase2_chrono_mm_consolidation(
                 shutil.copy2(pre_snap_dir / pt_name, final_snap_dir / pt_name)
         params_cpu = torch.load(pre_snap_dir / "parameters.pt", map_location="cpu", weights_only=True).clone()
         params_cpu[:n_gs, :3].copy_(sh0_cur.detach().cpu())
-        torch.save(params_cpu, final_snap_dir / "parameters.pt")
+        pending = final_snap_dir / ".parameters.pt.tmp"
+        torch.save(params_cpu, pending)
+        pending.replace(final_snap_dir / "parameters.pt")
         del params_cpu
     else:
         params_cpu = torch.load(pre_snap_dir / "parameters.pt", map_location="cpu", weights_only=True).clone()
         params_cpu[:n_gs, :3].copy_(sh0_cur.detach().cpu())
-        torch.save(params_cpu, final_snap_dir / "parameters.pt")
+        pending = final_snap_dir / ".parameters.pt.tmp"
+        torch.save(params_cpu, pending)
+        pending.replace(final_snap_dir / "parameters.pt")
         del params_cpu
 
     def _pack_sparse_sorties(P_list: list[torch.Tensor]) -> list[dict]:

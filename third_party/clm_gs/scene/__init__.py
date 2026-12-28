@@ -67,7 +67,10 @@ class Scene:
                 args.images,
                 args.eval,
                 args.llffhold,
-                args.eval_list,
+                split_mode=args.split_mode,
+                eval_image_select_mode=args.eval_image_select_mode,
+                eval_ratio=args.eval_ratio,
+                eval_image_list=getattr(args, "eval_image_list", ""),
             )
         else:  # NOTE: we only support colmap format and matrixcity format dataset for now.
             scene_info = sceneLoadTypeCallbacks["City"](
@@ -75,37 +78,6 @@ class Scene:
                 args.random_background,
                 args.white_background,
                 llffhold=args.llffhold,
-            )
-
-        if args.train_list:
-            with open(args.train_list, "r", encoding="utf-8") as file:
-                train_names = [line.strip() for line in file]
-            if not train_names or any(not name for name in train_names):
-                raise ValueError(
-                    f"Train list is empty or contains blank lines: {args.train_list}"
-                )
-            if len(train_names) != len(set(train_names)):
-                raise ValueError(f"Train list contains duplicate image names: {args.train_list}")
-
-            available_names = {
-                os.path.basename(camera.image_path)
-                for camera in scene_info.train_cameras
-            }
-            missing = sorted(set(train_names) - available_names)
-            if missing:
-                raise ValueError(
-                    f"Train list contains {len(missing)} images absent from the training split: {missing}"
-                )
-
-            train_name_set = set(train_names)
-            scene_info.train_cameras[:] = [
-                camera
-                for camera in scene_info.train_cameras
-                if os.path.basename(camera.image_path) in train_name_set
-            ]
-            print(
-                f"Using explicit train list '{args.train_list}': "
-                f"{len(scene_info.train_cameras)} train"
             )
 
         if not self.loaded_iter:
@@ -249,12 +221,6 @@ class Scene:
 
         if args.load_pt_path != "":
             self.gaussians.load_tensors(args.load_pt_path)
-            # Tensor exports omit the scene scale and densification sidecars.
-            # Restore these before training_setup builds the position LR schedule.
-            self.gaussians.spatial_lr_scale = self.cameras_extent
-            self.gaussians.sum_visible_count_in_one_batch = (
-                self.gaussians.max_radii2D.new_zeros(self.gaussians.get_xyz.shape[0])
-            )
         elif args.load_ply_path != "":
             self.gaussians.load_ply(args.load_ply_path)
         elif load_iteration:
@@ -468,7 +434,10 @@ def load_scene_info_for_rendering(args):
             args.images,
             args.eval,
             args.llffhold,
-            args.eval_list,
+            split_mode=args.split_mode,
+            eval_image_select_mode=args.eval_image_select_mode,
+            eval_ratio=args.eval_ratio,
+            eval_image_list=getattr(args, "eval_image_list", ""),
         )
     elif "matrixcity" in args.source_path:
         # MatrixCity format

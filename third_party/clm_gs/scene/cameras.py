@@ -16,7 +16,7 @@
 import torch
 from torch import nn
 import numpy as np
-from utils.graphics_utils import getWorld2View2, getProjectionMatrix
+from utils.graphics_utils import getWorld2View2, getProjectionMatrixFromIntrinsics
 from utils.general_utils import get_args, get_log_file
 import utils.general_utils as utils
 import time
@@ -52,21 +52,28 @@ class Camera(nn.Module):
         gt_alpha_mask,
         image_name,
         uid,
+        fx=None,
+        fy=None,
+        cx=None,
+        cy=None,
+        image_path=None,
+        depth_params=None,
         trans=np.array([0.0, 0.0, 0.0]),
         scale=1.0,
         offload=False,
-        cx=None,
-        cy=None,
     ):
         super(Camera, self).__init__()
 
         self.uid = uid
+        self.dataset_uid = uid
         self.colmap_id = colmap_id
         self.R = R
         self.T = T
         self.FoVx = FoVx
         self.FoVy = FoVy
         self.image_name = image_name
+        self.image_path = image_path
+        self.depth_params = depth_params
         self.device = "cpu" if offload else "cuda"
 
         args = get_args()
@@ -80,8 +87,34 @@ class Camera(nn.Module):
         self.original_image_backup = image.contiguous()
         self.image_width = self.original_image_backup.shape[2]
         self.image_height = self.original_image_backup.shape[1]
-        self.cx = self.image_width / 2.0 if cx is None else float(cx)
-        self.cy = self.image_height / 2.0 if cy is None else float(cy)
+        # Dataset readers have already scaled COLMAP intrinsics to the input
+        # RGB resolution. Raw decoding can crop the right/bottom edges, which
+        # does not shift or rescale the principal point.
+        self.native_Fx, self.native_Fy = fx, fy
+        self.native_Cx, self.native_Cy = cx, cy
+        # Old saved namespaces do not have the mode field; reproduce their K.
+        # Fresh runs receive the parser's explicit default of "colmap".
+        self.camera_intrinsics_mode = getattr(args, "camera_intrinsics_mode", "centered")
+        if self.camera_intrinsics_mode not in ("colmap", "centered"):
+            raise ValueError("camera_intrinsics_mode must be colmap or centered")
+        self.Fx = self.image_width / (2 * math.tan(self.FoVx * 0.5))
+        self.Fy = self.image_height / (2 * math.tan(self.FoVy * 0.5))
+        self.Cx = self.image_width / 2.0
+        self.Cy = self.image_height / 2.0
+        if self.camera_intrinsics_mode == "colmap":
+            self.Fx = float(fx) if fx is not None else self.Fx
+            self.Fy = float(fy) if fy is not None else self.Fy
+            self.Cx = float(cx) if cx is not None else self.Cx
+            self.Cy = float(cy) if cy is not None else self.Cy
+        if (not all(math.isfinite(v) for v in (self.Fx, self.Fy, self.Cx, self.Cy))
+                or self.Fx <= 0 or self.Fy <= 0):
+            raise ValueError(f"Invalid camera intrinsics for {image_name}")
+        self.FoVx = 2 * math.atan(self.image_width / (2 * self.Fx))
+        self.FoVy = 2 * math.atan(self.image_height / (2 * self.Fy))
+        self.ncc_scale = 1.0
+        self.monodepthmap = None
+        self.depth_mask = None
+        self.depth_reliable = True
 
         if args.time_image_loading:
             log_file.write(f"Image processing in {time.time() - start_time} seconds\n")
@@ -99,8 +132,9 @@ class Camera(nn.Module):
         )
         self.world_view_transform_backup = self.world_view_transform.clone().detach()
         self.projection_matrix = (
-            getProjectionMatrix(
-                znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy
+            getProjectionMatrixFromIntrinsics(
+                self.znear, self.zfar, self.Fx, self.Fy, self.Cx, self.Cy,
+                self.image_width, self.image_height,
             )
             .transpose(0, 1)
             .to(self.device)
@@ -119,14 +153,10 @@ class Camera(nn.Module):
         # Set up rasterization configuration
         image_width = int(self.image_width)
         image_height = int(self.image_height)
-        tanfovx = math.tan(self.FoVx * 0.5)
-        tanfovy = math.tan(self.FoVy * 0.5)
-        focal_length_x = self.image_width / (2 * tanfovx)
-        focal_length_y = self.image_height / (2 * tanfovy)
         K = torch.tensor(
             [
-                [focal_length_x, 0, self.cx],
-                [0, focal_length_y, self.cy],
+                [self.Fx, 0, self.Cx],
+                [0, self.Fy, self.Cy],
                 [0, 0, 1],
             ],
             device="cuda",
@@ -135,6 +165,39 @@ class Camera(nn.Module):
 
     def get_camera2world(self):
         return self.world_view_transform_backup.t().inverse()
+
+    def get_calib_matrix_nerf(self, scale=1.0):
+        intrinsic = torch.tensor(
+            [[self.Fx / scale, 0, self.Cx / scale], [0, self.Fy / scale, self.Cy / scale], [0, 0, 1]],
+            dtype=torch.float32,
+        )
+        return intrinsic, self.world_view_transform.transpose(0, 1).contiguous()
+
+    def get_rays(self, scale=1.0):
+        width, height = int(self.image_width / scale), int(self.image_height / scale)
+        x, y = torch.meshgrid(
+            torch.arange(width, device=self.world_view_transform.device),
+            torch.arange(height, device=self.world_view_transform.device),
+            indexing="xy",
+        )
+        return torch.stack(
+            ((x - self.Cx / scale) / self.Fx * scale, (y - self.Cy / scale) / self.Fy * scale, torch.ones_like(x)),
+            dim=-1,
+        ).float()
+
+    def get_k(self, scale=1.0):
+        return torch.tensor(
+            [[self.Fx / scale, 0, self.Cx / scale], [0, self.Fy / scale, self.Cy / scale], [0, 0, 1]],
+            device=self.world_view_transform.device,
+            dtype=torch.float32,
+        )
+
+    def get_inv_k(self, scale=1.0):
+        return torch.tensor(
+            [[scale / self.Fx, 0, -self.Cx / self.Fx], [0, scale / self.Fy, -self.Cy / self.Fy], [0, 0, 1]],
+            device=self.world_view_transform.device,
+            dtype=torch.float32,
+        )
 
     def update(self, dx, dy, dz):
         # Update the position of this camera pose. TODO: support updating rotation of camera pose.
@@ -154,8 +217,9 @@ class Camera(nn.Module):
                 .to(self.device)
             )
             self.projection_matrix = (
-                getProjectionMatrix(
-                    znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy
+                getProjectionMatrixFromIntrinsics(
+                    self.znear, self.zfar, self.Fx, self.Fy, self.Cx, self.Cy,
+                    self.image_width, self.image_height,
                 )
                 .transpose(0, 1)
                 .to(self.device)

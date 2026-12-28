@@ -22,7 +22,7 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from training.clm_gs.data_tools import read_images, read_names, sha256
+from continual_gs.utils.data_tools import read_images, read_names, sha256
 
 FILES = ('cameras.bin', 'images.bin', 'points3D.bin', 'points3D.ply')
 OBSERVATION = np.dtype([('x', '<f8'), ('y', '<f8'), ('point', '<i8')])

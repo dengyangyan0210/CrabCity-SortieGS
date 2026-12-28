@@ -26,9 +26,8 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[2]
-for p in (ROOT, ROOT / "preprocess/lidar_GT", ROOT / "comparisons/shared_checkpoint"):
-    if str(p) not in sys.path:
-        sys.path.insert(0, str(p))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from continual_gs.utils.lidar_sfm import read_views
 from continual_gs.utils.protocol import load_raw_tensors
@@ -66,12 +65,8 @@ def evaluate_chrono_rgb(
     from gsplat import rasterization
 
     rgb_out_dir = output_dir / "evaluation_v2"
-    if (rgb_out_dir / ".complete").is_file() and (rgb_out_dir / "metrics.json").is_file():
-        print(f"[SKIP] Chrono-Solar RGB evaluation already complete in {rgb_out_dir}", flush=True)
-        return json.loads((rgb_out_dir / "metrics.json").read_text())
-
     eval_names_all = set(read_names(protocol_dir / "eval.txt"))
-    pyr = torch.load(chrono_pyramid_path, map_location="cpu", weights_only=False)
+    pyr = torch.load(chrono_pyramid_path, map_location="cpu", weights_only=True, mmap=True)
 
     # Strict quarantine assertion: zero eval views in `sortie_meta` or `train_W34`!
     leaked_w34 = set(pyr["train_W34"].keys()) & eval_names_all
@@ -228,12 +223,14 @@ def evaluate_chrono_rgb(
         "zero_test_pixel_quarantine_verified": True,
         "gaussian_count": g_count,
         "splits": rgb_splits,
+        "overall": {k: float(np.mean([v[k] for v in row_by_name.values()]))
+                    for k in ("psnr", "ssim", "lpips")},
         "update_decoupled_psnr": {
             r: (
                 sum(rgb_decoupled_by_name[nm][r] for nm in u_names if r in rgb_decoupled_by_name[nm])
                 / max(sum(1 for nm in u_names if r in rgb_decoupled_by_name[nm]), 1)
             )
-            for r in RGB_SUBREGIONS
+            for r in RGB_SUBREGIONS if any(r in rgb_decoupled_by_name[n] for n in u_names)
         },
         "evaluation_wall_seconds": elapsed,
     }
