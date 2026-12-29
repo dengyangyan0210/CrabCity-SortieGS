@@ -1,18 +1,18 @@
-"""Shared inputs and archived 8-D MLP weights hosted on the Hub."""
+"""Shared CrabCity inputs and BASE checkpoints hosted on the Hub."""
 import hashlib
 import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs"
-ARCHIVE_MANIFEST = CONFIG / "archived_mlp_manifest.json"
-BENCHMARK = json.loads(ARCHIVE_MANIFEST.read_text())
+BENCHMARK_MANIFEST = CONFIG / "crabcity_benchmark_manifest.json"
+BENCHMARK = json.loads(BENCHMARK_MANIFEST.read_text())
 CHECKPOINTS = json.loads((CONFIG / "checkpoint_sha256.json").read_text())
 INPUT_INDEX = json.loads((CONFIG / "training_inputs_sha256.json").read_text())
 SCENES = [s["name"] for s in BENCHMARK["scenes"]]
 LOCAL_CKPT_SLUGS = {
     sc: ("citygs_mvs_gymnasium_100k_scratch_v2" if sc == "Gymnasium"
-         else f"citygs_mvs_{sc.lower()}_100k_pipeline_v1", "combine_row4_nsp_v2_stitch_b_chrono")
+         else f"citygs_mvs_{sc.lower()}_100k_pipeline_v1")
     for sc in SCENES
 }
 

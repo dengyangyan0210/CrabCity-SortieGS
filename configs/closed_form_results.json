@@ -11,9 +11,7 @@
     "eta_topo_max": 1.0,
     "unconsolidated_prior": 0.75,
     "ema_alpha": 0.25,
-    "grad_threshold": 0.0002,
-    "protect_consolidated_split": false,
-    "protect_consolidated_prune": false
+    "grad_threshold": 0.0002
   },
   "primary_exposures": 30000,
   "chrono_passes": 5,
@@ -35,8 +33,6 @@
       "Native_F1_pct": 57.12,
       "Time_s": 2057.59,
       "Gaussians_M": 26.114315,
-      "training_s": 1294.94,
-      "chrono_s": 762.65,
       "UpdateROI_F1_pct": 60.78900576170857
     },
     "OfficeBuilding": {
@@ -55,8 +51,6 @@
       "Native_F1_pct": 50.68,
       "Time_s": 1574.82,
       "Gaussians_M": 22.82814,
-      "training_s": 1140.66,
-      "chrono_s": 434.16,
       "UpdateROI_F1_pct": 55.51358648324056
     },
     "Residentialbuilding": {
@@ -75,8 +69,6 @@
       "Native_F1_pct": 44.52,
       "Time_s": 4601.72,
       "Gaussians_M": 38.24985,
-      "training_s": 4119.4,
-      "chrono_s": 482.32,
       "UpdateROI_F1_pct": 53.27858382670585
     },
     "campus": {
@@ -95,8 +87,6 @@
       "Native_F1_pct": 52.33,
       "Time_s": 1609.22,
       "Gaussians_M": 22.328703,
-      "training_s": 1198.14,
-      "chrono_s": 411.08,
       "UpdateROI_F1_pct": 58.457739710154485
     },
     "park": {
@@ -115,8 +105,6 @@
       "Native_F1_pct": 39.95,
       "Time_s": 1848.38,
       "Gaussians_M": 23.742219,
-      "training_s": 1168.35,
-      "chrono_s": 680.03,
       "UpdateROI_F1_pct": 30.563409307929035
     },
     "forest": {
@@ -135,8 +123,6 @@
       "Native_F1_pct": 32.49,
       "Time_s": 2891.85,
       "Gaussians_M": 35.117646,
-      "training_s": 2433.76,
-      "chrono_s": 458.09,
       "UpdateROI_F1_pct": 35.14586193551696
     }
   },
@@ -149,14 +135,11 @@
     "Native_F1_pct": 46.181666666666665,
     "Time_s": 2430.596666666667,
     "Gaussians_M": 28.063478833333335,
-    "training_s": 1892.5416666666667,
-    "chrono_s": 538.055,
     "UpdateROI_F1_pct": 48.95803117087591
   },
   "notes": [
     "Per-scene RGB averages cover the held-out images. Scenes have equal weight.",
     "Native_F1_pct uses the full mesh in the original frame. UpdateROI_F1_pct uses registered crops.",
-    "Time_s covers the geometry update and appearance consolidation. It excludes preprocessing, rendering for evaluation and mesh scoring.",
-    "The archived MLP download uses a separate manifest. These results describe the closed-form experiments."
+    "Time_s covers the geometry update and appearance consolidation. It excludes preprocessing, rendering for evaluation and mesh scoring."
   ]
 }

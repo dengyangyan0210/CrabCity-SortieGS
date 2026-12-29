@@ -25,9 +25,7 @@
       "eta_topo_max": 1.0,
       "unconsolidated_prior": 0.75,
       "ema_alpha": 0.25,
-      "grad_threshold": 0.0002,
-      "protect_consolidated_split": false,
-      "protect_consolidated_prune": false
+      "grad_threshold": 0.0002
     },
     "base_replay": "Use the per-scene integer quotas in primary_exposures with co-visibility replay",
     "chrono_mm_passes": 5,
@@ -469,9 +467,5 @@
   },
   "release": "SortieGS with closed-form plasticity and Chrono-Solar",
   "results_file": "closed_form_results.json",
-  "checkpoint_archive": {
-    "manifest": "archived_mlp_manifest.json",
-    "initial_100k": "Shared BASE models used by the closed-form and learned variants",
-    "continual_30k": "Archived 8-D MLP updates only. Train the analytic variant locally to reproduce the current benchmark."
-  }
+  "initial_checkpoint": "<scene>/initial_100k/iteration_99997"
 }

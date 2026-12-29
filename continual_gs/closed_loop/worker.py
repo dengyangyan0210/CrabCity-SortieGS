@@ -13,7 +13,7 @@ import torch.utils.data as tud
 
 from continual_gs.utils.data_tools import read_names
 from continual_gs.utils.lidar_sfm import read_views
-from continual_gs.plasticity.plasticity_net import NSPConfig
+from continual_gs.plasticity.closed_form import NSPConfig
 from continual_gs.stitching.covis_stitch import (
     StitchConfig, build_covis_lncc_table, covis_lncc_hook,
     load_training_colmap_tracks, make_covis_replay_plan,
@@ -147,7 +147,7 @@ def build_train_argv(backbone, output, initial, capacity, iters, inp):
 
 
 def run_continual_worker(*, scene_dir, initial_checkpoint, seed_ply, clm_backbone_root,
-                         output_dir, gate_config, quota, prealloc_capacity, gate_mode="analytic"):
+                         output_dir, gate_config, quota, prealloc_capacity):
     """Run in a dedicated process. CLM sets global state and uses the first visible GPU."""
     out_dir = output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -207,14 +207,13 @@ def run_continual_worker(*, scene_dir, initial_checkpoint, seed_ply, clm_backbon
     update_stems = {Path(n).stem for n in update}
     old_sampler, old_argv, old_cwd = tud.RandomSampler, sys.argv, os.getcwd()
     try:
-        tud.RandomSampler = make_sampler_class(tud, old_sampler, plan, base_stems, update_stems, sampler_records)
+        tud.RandomSampler = make_sampler_class(tud, plan, base_stems, update_stems, sampler_records)
         sys.argv = argv
         os.chdir(clm_backbone_root)
         model = GaussianModelCLMOffload
         with ExitStack() as stack:
             stack.enter_context(compact_save_and_lncc_tracker(
-                model, CityGSMVSRuntime, CityGSMVSData, base_stems, update_stems, aux_records,
-                allow_empty_pairs=False))
+                model, CityGSMVSRuntime, base_stems, update_stems, aux_records))
             stack.enter_context(fast_lossless_train_hooks(
                 model, engine, citygsmvs_rendering, CityGSMVSData, native_utils, state=state,
                 decouple_neighbor_filter=True, unchunk_geometry=True))
@@ -226,13 +225,12 @@ def run_continual_worker(*, scene_dir, initial_checkpoint, seed_ply, clm_backbon
                 CityGSMVSData, lncc_table_by_stem=lncc_table, base_stems=base_stems,
                 update_stems=update_stems, state=state, wide_stitch_until_iter=stitch_cfg.wide_stitch_until_iter))
             stack.enter_context(modulated_mono_depth_hook(
-                CityGSMVSData, update_inv_depths=inv, base_stems=base_stems, state=state, skip_base=False))
+                CityGSMVSData, update_inv_depths=inv, base_stems=base_stems, state=state))
             stack.enter_context(nsp_grow_hooks(
                 model, engine, native_utils, base_stems=base_stems, update_stems=update_stems,
                 seed_pack=seed_pack, expected_events=expected_events, state=state,
                 cfg=NSPConfig(**gate_config), base_views=base_views,
-                citygsmvs_rendering=citygsmvs_rendering, save_net_dir=out_dir,
-                gate_mode=gate_mode, gate_seed=None if gate_mode == "mlp" else 0))
+                citygsmvs_rendering=citygsmvs_rendering))
             runpy.run_path(str(clm_backbone_root / "train.py"), run_name="__main__")
     finally:
         tud.RandomSampler, sys.argv = old_sampler, old_argv
@@ -245,14 +243,9 @@ def run_continual_worker(*, scene_dir, initial_checkpoint, seed_ply, clm_backbon
         if not (snap / f"{name}.pt").is_file():
             raise FileNotFoundError(snap / f"{name}.pt")
     diag = state.get("nsp_final_diagnostics")
-    if diag is not None and diag["gate_mode"] != gate_mode:
-        raise RuntimeError("The executed gate differs from the requested gate")
-    if gate_mode == "analytic":
-        if iters > 1804 and not diag:
-            raise RuntimeError("Missing final gate diagnostics")
-        if state.get("gate_train_steps", 0) or state.get("nsp_param_count", 0):
-            raise RuntimeError("The closed-form gate must run without a network")
-    report = dict(gate_mode=gate_mode, gate=gate_config, gate_diagnostics=diag,
+    if iters > 1804 and not diag:
+        raise RuntimeError("Missing final gate diagnostics")
+    report = dict(gate_mode="analytic", gate=gate_config, gate_diagnostics=diag,
                   primary=sampler_records, auxiliary=aux_records)
     (out_dir / "geometry_stats.json").write_text(json.dumps(report, indent=2) + "\n")
     return snap

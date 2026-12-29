@@ -2,14 +2,14 @@
 
 [![GitHub Code](https://img.shields.io/badge/Code-GitHub-181717?logo=github)](https://github.com/dengyangyan0210/CrabCity-ContinualGS)
 [![Dataset](https://img.shields.io/badge/Dataset-CrabCity_6_Scenes-FFD21E?logo=huggingface)](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS)
-[![Checkpoints](https://img.shields.io/badge/Checkpoints-BASE_and_archived_MLP-007EC6?logo=huggingface)](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints)
+[![Checkpoints](https://img.shields.io/badge/Checkpoints-BASE-007EC6?logo=huggingface)](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 **SortieGS** updates a pretrained aerial 3D Gaussian Splatting model from additional UAV flights. This repository contains the PyTorch/CUDA implementation and evaluation tools for the six-scene **CrabCity** benchmark.
 
 **Current method** · Closed-form plasticity and Chrono-Solar give **27.13 dB overall PSNR**, **46.18% full-scene mesh F1** and a mean update time of **2,431 s**.
 
-**Checkpoints** · Start from the shared `initial_100k` weights to [train the closed-form update](#train-the-closed-form-update). The downloadable `continual_30k` weights belong to the [archived 8-D MLP runs](docs/ARCHIVED_MLP.md). Closed-form updates are currently available by training locally. Access to the data and checkpoint repositories requires separate manual approval.
+**Checkpoints** · Start from the shared `initial_100k` weights to [train the closed-form update](#train-the-closed-form-update) locally. Access to the data and checkpoint repositories requires separate manual approval.
 
 <div align="center">
   <a href="https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS">
@@ -28,7 +28,7 @@
 2. **Closed-form plasticity.** Projected radii and image gradients from BASE and UPDATE views determine historical stability $\Omega_{i,B}$ and refinement demand $S_{i,U}$. The [default gate](continual_gs/closed_loop/nsp_grow_hooks.py) evaluates $p_i=\sigma((S_{i,U}-0.95\Omega_{i,B})/0.20)$ directly. It scales geometry updates and the cloning and splitting scores. The first 450 batches collect statistics during densification. The remaining geometry updates use cached gates.
 3. **Chrono-Solar.** Five passes over the training views adjust shared color and time-dependent appearance with geometry and opacity fixed. Gymnasium uses uncapped sorties. Each other scene uses a 168-frame cap.
 
-The [benchmark manifest](configs/crabcity_benchmark_manifest.json) specifies training quotas, gate settings, scene splits, mesh tolerances and per-scene results. The [plasticity functions](continual_gs/plasticity/plasticity_net.py) define the statistics used by the analytic gate and the learned control.
+The [benchmark manifest](configs/crabcity_benchmark_manifest.json) specifies training quotas, gate settings, scene splits, mesh tolerances and per-scene results. The [plasticity functions](continual_gs/plasticity/closed_form.py) define the statistics used by the analytic gate.
 
 ## Six-scene comparison
 
@@ -48,7 +48,7 @@ Compared with the incremental baseline, SortieGS gained 0.90 dB overall and 1.84
 
 ### Closed-form results by scene
 
-The [per-scene scores](configs/closed_form_results.json) include the two mesh protocols and separate timings for geometry and appearance. The table reports full-scene F1 in the original coordinate frame.
+The [per-scene scores](configs/closed_form_results.json) include the two mesh protocols and total update time. The table reports full-scene F1 in the original coordinate frame.
 
 | Scene | B PSNR | U PSNR | Overall PSNR | SSIM | LPIPS | Full mesh F1 (%) | #GS (M) | Time (s) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -110,10 +110,10 @@ tar -xf "$CRABCITY_ROOT/Gymnasium/dataset/Gymnasium_images_4.tar" -C "$CRABCITY_
 RUN=./outputs/Gymnasium/analytic_30k
 python scripts/train_continual_update.py --scene Gymnasium \
   --initial-checkpoint "$CHECKPOINT_ROOT/Gymnasium/initial_100k/iteration_99997" \
-  --gate analytic --output-dir "$RUN" --gpu 0
+  --output-dir "$RUN" --gpu 0
 ```
 
-Use a new output directory for each run. Add `--dry-run` to inspect the schedule without loading tensors. The default `--gate analytic` has zero learned gate parameters and zero gate training steps. See `geometry_stats.json` for the executed mode and diagnostics. Only `--gate mlp` produces `plasticity_net.pt`. The `--gate none` control uses unscaled geometry updates and densification scores with the same replay schedule.
+Use a new output directory for each run. Add `--dry-run` to inspect the schedule without loading tensors. See `geometry_stats.json` for closed-form gate diagnostics.
 
 ### Evaluate a trained update
 
@@ -138,10 +138,10 @@ Per-view LiDAR depth maps are excluded from the public dataset. To reproduce dep
 Download the data for all six scenes and the six `initial_100k` checkpoints. Extract each image archive as above. The script trains and evaluates one scene at a time.
 
 ```bash
-GATE=analytic OUTPUT_ROOT=./outputs/analytic GPU=0 bash scripts/run_all_6scenes.sh
+OUTPUT_ROOT=./outputs/analytic GPU=0 bash scripts/run_all_6scenes.sh
 ```
 
-To run a control, select `GATE=mlp` or `GATE=none` and use a different `OUTPUT_ROOT`. The [data guide](docs/DATASET_AND_CHECKPOINTS.md) covers file layout and verification of the old checkpoint archive.
+The [data guide](docs/DATASET_AND_CHECKPOINTS.md) covers file layout and verification of the training inputs and BASE checkpoints.
 
 ## Acknowledgements and license
 

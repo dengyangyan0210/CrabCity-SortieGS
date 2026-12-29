@@ -1,27 +1,7 @@
 #!/usr/bin/env python3
-"""Stage 5 / Direction B: Sortie-Segmented 2-Scale Surface-Voxel Chrono-Solar Radiometric Decoupling
-(`chrono_solar_hooks.py`) for `CityGS-MVS + CLM-GS`.
-
-Architecture (100% Pure-3DGS at Inference, Zero Source Training Images Saved, Zero Test-Pixel Access):
-  1. Strict Exposure-Quota Split (`total_budget = phase1_iters + phase2_exposures`):
-     Splits the exact `25%base` exposure budget (`B_total = round(total_budget * base_pct / 100)`,
-     `U_total = total_budget - B_total`) across:
-       - Phase I (`phase1_iters` exposures in `CityGS-MVS + Seed + Bi-Dir NSP-Net + CoVis Stitch`):
-         After topology freezes at `densify_until + bsz`, activates a lightweight `2.5m` Coarse 3D
-         Surface-Voxel Solar-Shadow Field `P_coarse` (`~0.8 GiB` VRAM) + per-training-camera `3x4`
-         AE/AWB trajectory matrices `W34`, absorbing cross-sortie cast shadows & white-balance jumps
-         live so Gaussian geometry (`xyz, scale, rot, opacity`) and canonical SH (`f_dc, f_rest`)
-         optimize without cross-hour tug-of-war.
-       - Phase II (`phase2_exposures` exact exposures = `n_mm_passes` passes over `base_train` and
-         `update_train` drawn strictly from the remaining `B_total` and `U_total` quotas):
-         Executes the Sortie-Streaming 2-Scale (`2.5m` Coarse + `0.35m` Fine) Jensen-Hessian
-         Majorization-Minimization (MM) solver + 1-pixel canonical `sh0` de-oscillation, saving the
-         updated 5-tensor checkpoint (`xyz, opacity, scaling, rotation, parameters`) and compact
-         `chrono_solar_pyramid.pt`.
-"""
+"""Fit Chrono-Solar on the fixed geometry from the closed-form update."""
 from __future__ import annotations
 
-from contextlib import contextmanager
 from datetime import datetime
 import math
 import os
@@ -203,349 +183,6 @@ def compose_sh_linear(sh0_sub: torch.Tensor, shN_sub: torch.Tensor, p4: torch.Te
     return torch.cat([sh0_eff.unsqueeze(1), shN_eff], dim=1)
 
 
-def compute_strict_chrono_quota_split(
-    total_exposures: int,
-    base_percent: float,
-    n_base_train: int,
-    n_update_train: int,
-    batch_size: int = 4,
-) -> dict:
-    """Split an exact `(total_exposures, base_percent)` budget across Phase I (in-loop SGD)
-    and Phase II (exact 2-scale MM passes) with ZERO extra Base or Update exposures!
-    """
-    b_tot = int(round(float(total_exposures) * float(base_percent) / 100.0))
-    u_tot = int(total_exposures) - b_tot
-
-    if total_exposures >= 24000:
-        # Formal 30k regime: 3 FULL passes over all 1,448 Base + 430 Update views (4,344 B + 1,292 U = 5,636),
-        # leaving 3,156 Base + 21,208 Update = 24,364 exposures for Phase I!
-        n_mm_passes = 3
-        b_p2 = 3 * n_base_train
-        u_p2 = 3 * n_update_train
-    else:
-        # Fast 6k validation regime: ~900 Base + ~860 Update across 2 stratified passes (~1,760 Phase II, ~4,240 Phase I)
-        n_mm_passes = 2
-        b_p2 = min(n_base_train, int(0.60 * b_tot))
-        u_p2 = min(2 * n_update_train, int(0.20 * u_tot))
-
-    p2_raw = b_p2 + u_p2
-    # Adjust u_p2 by at most 0..3 views so Phase I `total_exposures - p2_tot` is an exact multiple of `batch_size`!
-    rem = (total_exposures - p2_raw) % batch_size
-    if rem != 0:
-        u_p2 += rem
-    p2_tot = b_p2 + u_p2
-    p1_tot = total_exposures - p2_tot
-    b_p1 = b_tot - b_p2
-    u_p1 = u_tot - u_p2
-    assert p1_tot % batch_size == 0 and b_p1 > 0 and u_p1 > 0
-    assert (b_p1 + b_p2) == b_tot and (u_p1 + u_p2) == u_tot
-    return {
-        "total_exposures": int(total_exposures),
-        "total_base": b_tot,
-        "total_update": u_tot,
-        "phase1_iters": p1_tot,
-        "phase1_base": b_p1,
-        "phase1_update": u_p1,
-        "phase2_exposures": p2_tot,
-        "phase2_base": b_p2,
-        "phase2_update": u_p2,
-        "phase2_mm_passes": n_mm_passes,
-    }
-
-
-def make_phase1_chrono_plan(
-    base_train_names: list[str],
-    update_train_names: list[str],
-    covis_plan_fn,
-    proto_dir: Path,
-    joint_sparse_dir: Path,
-    stitch_cfg,
-    quota: dict,
-    batch_size: int = 4,
-    seed: int = 0,
-    cache_dir: Path | None = None,
-) -> tuple[dict, dict]:
-    """Build Phase-I `sampling_plan` with exact `(phase1_base, phase1_update)` exposures,
-    keeping `25%` Base density during the early topology-growth window (`iters 1..min(6000, phase1_iters//2)`)
-    so `Seed + Bi-Dir NSP-Net` behaves identically to `Row 3-B`, and distributing remaining Base views
-    with `Stitch` co-visibility prioritization across the rest of Phase I.
-    """
-    p1_iters = int(quota["phase1_iters"])
-    b_p1 = int(quota["phase1_base"])
-    plan, stats = covis_plan_fn(
-        proto_dir,
-        joint_sparse_dir,
-        100.0 * float(b_p1) / float(p1_iters),
-        total_views=p1_iters,
-        batch_size=batch_size,
-        seed=seed,
-        cfg=stitch_cfg,
-        base_quota_override=b_p1,
-        cache_dir=cache_dir,
-    )
-    return plan, stats
-
-
-@contextmanager
-def phase1_live_chrono_hooks(
-    engine,
-    base_engine,
-    utils,
-    train_names: list[str],
-    state: dict | None = None,
-    online_lr: float = 0.0035,
-    coarse_vox_m: float = 4.00,
-):
-    """In-loop live `4.0m` Coarse Chrono-Solar + `3x4` Sensor Trajectory Decoupling during Phase I
-    post-densification (`iter > densify_until + bsz`, once `_rc_sh_promoted` is active and `N` is fixed).
-    Mutates microbatch `filtered_shs` & `v_coeffs` strictly IN-PLACE (~0.45 GiB total VRAM footprint!).
-    """
-    sortie_meta = build_disjoint_sortie_knots(train_names, frames_per_knot=32.0)
-    tot_k = int(sortie_meta["total_knots"])
-    stem_to_name = {Path(nm).stem: nm for nm in train_names}
-    knot_lookup: dict[str, tuple[int, int, float, float]] = {}
-    for nm in train_names:
-        s_idx, j0, j1, w0, w1 = query_sortie_knot(sortie_meta, nm)
-        k_off = int(sortie_meta["sorties"][s_idx]["k_offset"])
-        knot_lookup[Path(nm).stem] = (k_off + j0, k_off + j1, w0, w1)
-
-    dev = torch.device("cuda:0")
-    eye34 = torch.zeros((4, 3), device=dev, dtype=torch.float32)
-    eye34[0, 0] = eye34[1, 1] = eye34[2, 2] = 1.0
-    train_W34: dict[str, torch.Tensor] = {nm: eye34.clone() for nm in train_names}
-
-    holder = {
-        "initialized": False,
-        "vid_coarse": None,
-        "vox_lo": None,
-        "uniq_keys": None,
-        "M_coarse": 0,
-        "P_coarse": None,     # [tot_k, M_coarse, 4] fp16
-        "V_rms": None,        # [tot_k, M_coarse, 4] bf16 RMSprop second moment
-        "sortie_meta_coarse": sortie_meta,
-        "train_W34": train_W34,
-    }
-    stats = {
-        "live_adapted_views": 0,
-        "M_coarse": 0,
-        "coarse_knots": tot_k,
-    }
-    if state is not None:
-        state["phase1_chrono_holder"] = holder
-        state["phase1_chrono_stats"] = stats
-
-    orig_fwd_inplace = engine.pipeline_forward_one_step_shs_inplace
-    orig_sh_bwd = engine.spherical_harmonics_bwd_inplace
-    orig_eng_loss = engine.torch_compiled_loss
-    orig_base_loss = base_engine.torch_compiled_loss
-    prev_notify = getattr(engine, "_bt_notify_microbatch", None)
-
-    cur_micro: dict = {}
-
-    def _notify_micro(this_filter: torch.Tensor, cam) -> None:
-        if prev_notify is not None:
-            prev_notify(this_filter, cam)
-        cur_micro["this_filter"] = this_filter
-        cur_micro["cam"] = cam
-
-    def _lazy_init(gaussians) -> None:
-        if holder["initialized"]:
-            return
-        with torch.no_grad():
-            means = gaussians._xyz.detach()
-            op_act = gaussians.opacity_activation(gaussians._opacity.detach()).squeeze(-1)
-            vid_c, lo_cpu, uniq_cpu, m_c = build_surface_voxel_table(means, op_act, min_op=0.05, vox_m=coarse_vox_m)
-            holder["vid_coarse"] = vid_c
-            holder["vox_lo"] = lo_cpu
-            holder["uniq_keys"] = uniq_cpu
-            holder["M_coarse"] = m_c
-            holder["P_coarse"] = torch.zeros((tot_k, m_c, 4), device=dev, dtype=torch.float16)
-            holder["V_rms"] = torch.full((tot_k, m_c, 4), 1e-6, device=dev, dtype=torch.bfloat16)
-            holder["initialized"] = True
-            stats["M_coarse"] = m_c
-            print(
-                f"[ChronoSolar-Phase1] Activated live 2.5m Coarse Field: M_coarse={m_c:,}, K={tot_k} "
-                f"(+{tot_k * m_c * 16 / 1024**3:.2f} GiB VRAM)",
-                flush=True,
-            )
-
-    def wrapped_fwd_inplace(
-        filtered_opacity_gpu,
-        filtered_scaling_gpu,
-        filtered_rotation_gpu,
-        filtered_xyz_gpu,
-        filtered_shs,
-        camera,
-        scene,
-        gaussians,
-        background,
-        pipe_args,
-        citygsmvs_runtime=None,
-    ):
-        cur_micro["active"] = False
-        if getattr(gaussians, "_rc_sh_promoted", False) and cur_micro.get("this_filter") is not None:
-            stem = Path(getattr(camera, "image_name", "")).stem
-            kl = knot_lookup.get(stem)
-            if kl is not None:
-                _lazy_init(gaussians)
-                this_filter = cur_micro["this_filter"]
-                if int(this_filter.shape[0]) == int(filtered_shs.shape[0]):
-                    k0, k1, w0, w1 = kl
-                    with torch.no_grad():
-                        vc = holder["vid_coarse"].index_select(0, this_filter)
-                        Pc = holder["P_coarse"]
-                        p4 = w0 * Pc[k0].index_select(0, vc).float() + w1 * Pc[k1].index_select(0, vc).float()
-                        ds = p4[:, 0:1].clamp(-0.55, 0.70)
-                        b = p4[:, 1:4].clamp(-0.40, 0.40)
-                        s = 1.0 + ds
-                        # Strictly IN-PLACE mutation of microbatch `filtered_shs` (0 GiB extra allocation!)
-                        sh_16_3 = filtered_shs.view(-1, 16, 3)
-                        sh_16_3.mul_(s.unsqueeze(1))
-                        sh_16_3[:, 0, :].add_((ds * 0.5 + b) * (1.0 / SH_C0))
-                    cur_micro["active"] = True
-                    cur_micro["stem"] = stem
-                    cur_micro["name"] = stem_to_name[stem]
-                    cur_micro["vc"] = vc
-                    cur_micro["k_pack"] = (k0, k1, w0, w1)
-                    cur_micro["s_vis"] = s
-                    cur_micro["b_vis"] = b
-                    stats["live_adapted_views"] += 1
-                    return orig_fwd_inplace(
-                        filtered_opacity_gpu,
-                        filtered_scaling_gpu,
-                        filtered_rotation_gpu,
-                        filtered_xyz_gpu,
-                        filtered_shs,
-                        camera,
-                        scene,
-                        gaussians,
-                        background,
-                        pipe_args,
-                        citygsmvs_runtime=citygsmvs_runtime,
-                    )
-
-        return orig_fwd_inplace(
-            filtered_opacity_gpu,
-            filtered_scaling_gpu,
-            filtered_rotation_gpu,
-            filtered_xyz_gpu,
-            filtered_shs,
-            camera,
-            scene,
-            gaussians,
-            background,
-            pipe_args,
-            citygsmvs_runtime=citygsmvs_runtime,
-        )
-
-    def _make_wrapped_loss(orig_fn):
-        def _loss(pred_chw: torch.Tensor, gt_chw: torch.Tensor):
-            if not cur_micro.get("active", False):
-                return orig_fn(pred_chw, gt_chw)
-            nm = cur_micro["name"]
-            with torch.no_grad():
-                raw_hw3 = pred_chw.detach().float().permute(1, 2, 0)
-                gt_f = gt_chw.detach().float().mul_(1.0 / 255.0) if gt_chw.dtype == torch.uint8 else gt_chw.detach().float()
-                gt_hw3 = gt_f.permute(1, 2, 0)
-                W_est = solve_W34_ridge(raw_hw3, gt_hw3, eye34, lam=2500.0)
-                train_W34[nm].mul_(0.80).add_(W_est, alpha=0.20)
-                W_cur = train_W34[nm]
-            # Differentiable W34 application on [3, H, W]: out_c = sum_k pred_k * W_cur[k, c] + W_cur[3, c]
-            A_33 = W_cur[:3, :].T  # [3, 3]
-            b_311 = W_cur[3, :].view(3, 1, 1)
-            pred_adapted = torch.einsum("oc,chw->ohw", A_33, pred_chw) + b_311
-            return orig_fn(pred_adapted, gt_chw)
-        return _loss
-
-    def wrapped_sh_bwd(degrees_to_use, dirs, coeffs, v_coeffs, v_colors):
-        if not cur_micro.get("active", False):
-            return orig_sh_bwd(
-                degrees_to_use=degrees_to_use,
-                dirs=dirs,
-                coeffs=coeffs,
-                v_coeffs=v_coeffs,
-                v_colors=v_colors,
-            )
-        s_vis = cur_micro.pop("s_vis")
-        b_vis = cur_micro.pop("b_vis")
-        vc = cur_micro.pop("vc")
-        k0, k1, w0, w1 = cur_micro.pop("k_pack")
-        cur_micro["active"] = False
-
-        # Strictly IN-PLACE backward into `v_coeffs` (0 GiB extra buffer!)
-        v_dirs = orig_sh_bwd(
-            degrees_to_use=degrees_to_use,
-            dirs=dirs,
-            coeffs=coeffs,
-            v_coeffs=v_coeffs,
-            v_colors=v_colors,
-        )
-        with torch.no_grad():
-            m_vis = int(s_vis.shape[0])
-            v_48 = v_coeffs.view(m_vis, 48)
-            eff_48 = coeffs.view(m_vis, 48)
-            v_16_3 = v_coeffs.view(m_vis, 16, 3)
-
-            # Chunked dot product `(v_48 * eff_48).sum(-1)` so temp peak is <0.15 GiB even at M=6M!
-            dot_eff = torch.empty((m_vis, 1), device=v_coeffs.device, dtype=torch.float32)
-            ch_sz = 1_000_000
-            for cs in range(0, m_vis, ch_sz):
-                ce = min(cs + ch_sz, m_vis)
-                dot_eff[cs:ce, 0] = (v_48[cs:ce] * eff_48[cs:ce]).sum(dim=-1)
-
-            g_b = v_16_3[:, 0, :] * (1.0 / SH_C0)
-            # Note: eff_shs * v_eff + g_b * (0.5 * s - (s - 1)*0.5 - b) = s * (raw_shs * v_eff + g_b * 0.5)!
-            num_ds = dot_eff - (g_b * b_vis).sum(dim=-1, keepdim=True) + g_b.sum(dim=-1, keepdim=True) * 0.5
-            g_ds = num_ds / s_vis.clamp(min=0.35)
-            g_p4 = torch.cat([g_ds, g_b], dim=-1)
-
-            # Scale `v_coeffs` IN-PLACE by `s_vis` for exact canonical raw SH gradient!
-            v_16_3.mul_(s_vis.unsqueeze(1))
-
-            m_c = holder["M_coarse"]
-            Pc = holder["P_coarse"]
-            Vr = holder["V_rms"]
-            g_vox = torch.zeros((m_c, 4), device=v_coeffs.device, dtype=torch.float32)
-            g_vox.index_add_(0, vc, g_p4)
-            g_vox[0] = 0.0
-            touched = g_vox.abs().sum(dim=-1) > 0
-            t_idx = torch.nonzero(touched, as_tuple=False).flatten()
-            if t_idx.numel() > 0:
-                gv_sub = g_vox.index_select(0, t_idx)
-                for k_idx, wk in ((k0, w0), (k1, w1)):
-                    if wk < 1e-4:
-                        continue
-                    gk = gv_sub * wk
-                    vk = Vr[k_idx].index_select(0, t_idx).float()
-                    vk.mul_(0.95).addcmul_(gk, gk, value=0.05)
-                    step_p = online_lr * gk / (vk.sqrt() + 1e-8)
-                    pk = Pc[k_idx].index_select(0, t_idx).float() - step_p
-                    pk[:, 0].clamp_(-0.55, 0.70)
-                    pk[:, 1:4].clamp_(-0.40, 0.40)
-                    Pc[k_idx].index_copy_(0, t_idx, pk.to(torch.float16))
-                    Vr[k_idx].index_copy_(0, t_idx, vk.to(torch.bfloat16))
-        del s_vis, b_vis, vc
-        return v_dirs
-
-    engine._bt_notify_microbatch = _notify_micro
-    engine.pipeline_forward_one_step_shs_inplace = wrapped_fwd_inplace
-    engine.spherical_harmonics_bwd_inplace = wrapped_sh_bwd
-    engine.torch_compiled_loss = _make_wrapped_loss(orig_eng_loss)
-    base_engine.torch_compiled_loss = _make_wrapped_loss(orig_base_loss)
-    try:
-        yield stats
-    finally:
-        if prev_notify is None:
-            if hasattr(engine, "_bt_notify_microbatch"):
-                delattr(engine, "_bt_notify_microbatch")
-        else:
-            engine._bt_notify_microbatch = prev_notify
-        engine.pipeline_forward_one_step_shs_inplace = orig_fwd_inplace
-        engine.spherical_harmonics_bwd_inplace = orig_sh_bwd
-        engine.torch_compiled_loss = orig_eng_loss
-        base_engine.torch_compiled_loss = orig_base_loss
-
-
 def run_phase2_chrono_mm_consolidation(
     pre_snap_dir: Path,
     final_snap_dir: Path,
@@ -555,7 +192,6 @@ def run_phase2_chrono_mm_consolidation(
     base_train_names: list[str],
     update_train_names: list[str],
     quota: dict,
-    warm_W34: dict[str, torch.Tensor] | None = None,
     seed: int = 42,
     max_sortie_frames: int = 168,
 ) -> dict:
@@ -564,7 +200,6 @@ def run_phase2_chrono_mm_consolidation(
     and `quota['phase2_update']` Update exposures (`0` extra exposures!).
     Writes updated 5-tensor checkpoint into `final_snap_dir` and compact Chrono-Solar pyramid to `chrono_save_path`.
     """
-    import shutil
     from gsplat import rasterization
     from continual_gs.utils.lidar_sfm import read_views
     from continual_gs.utils.protocol import load_raw_tensors
@@ -574,7 +209,6 @@ def run_phase2_chrono_mm_consolidation(
     device = torch.device("cuda:0")
 
     train_all = list(base_train_names) + list(update_train_names)
-    base_set = set(base_train_names)
     sortie_meta = build_disjoint_sortie_knots(train_all, frames_per_knot=12.0, max_sortie_frames=max_sortie_frames)
     sortie_specs = sortie_meta["sorties"]
     view_s_knot = {nm: query_sortie_knot(sortie_meta, nm) for nm in train_all}
@@ -603,10 +237,7 @@ def run_phase2_chrono_mm_consolidation(
 
     eye34 = torch.zeros((4, 3), device=device, dtype=torch.float32)
     eye34[0, 0] = eye34[1, 1] = eye34[2, 2] = 1.0
-    train_W34 = {
-        nm: (warm_W34[nm].detach().to(device).clone() if (warm_W34 and nm in warm_W34) else eye34.clone())
-        for nm in train_all
-    }
+    train_W34 = {nm: eye34.clone() for nm in train_all}
 
     # Build exact per-pass view lists honoring `phase2_base` and `phase2_update` strictly!
     n_passes = int(quota["phase2_mm_passes"])
@@ -616,7 +247,6 @@ def run_phase2_chrono_mm_consolidation(
 
     b_pool = list(base_train_names)
     u_pool = list(update_train_names)
-    pass_schedules: list[set[str]] = []
     # Stratified round-robin without replacement across passes so coverage is maximized within exact quota!
     b_cursor = 0
     u_cursor = 0

@@ -1,4 +1,4 @@
-"""Regression tests for the current benchmark, training CLI and archived weights."""
+"""Regression tests for the benchmark, training CLI and BASE weights."""
 import contextlib
 import inspect
 import io
@@ -9,32 +9,19 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-import torch
 
 from continual_gs.closed_loop.chrono_solar_hooks import run_phase2_chrono_mm_consolidation
 from continual_gs.closed_loop.worker import load_depth_priors, run_continual_worker
-from continual_gs.plasticity.plasticity_net import (
-    NSPConfig, PlasticityNet, build_nsp_features, compute_nsp_variational_loss,
-)
+from continual_gs.plasticity.closed_form import NSPConfig
 from scripts import train_continual_update as train
 from scripts import release_files
 from scripts import evaluate_suite as evaluate
 
 
 class PaperRelease(unittest.TestCase):
-    def test_gate_and_loss(self):
+    def test_gate_config(self):
         cfg = NSPConfig(**train.MANIFEST["default_method_config"]["stage3_gate_config"])
         self.assertEqual(cfg, NSPConfig())
-        net = PlasticityNet(cfg)
-        self.assertEqual(sum(p.numel() for p in net.parameters()), 1393)
-        data = torch.arange(4, dtype=torch.float32)
-        z = build_nsp_features(data > 1, data, data, data, data, data, data, data, data, data)
-        self.assertEqual(tuple(z.shape), (4, 8))
-        self.assertTrue(torch.isfinite(z).all())
-        logits = net.forward_logits(z)
-        loss = compute_nsp_variational_loss(logits, data, data.flip(0), cfg)
-        loss.backward()
-        self.assertTrue(all(torch.isfinite(p.grad).all() for p in net.parameters()))
 
     def test_reference_and_all_dry_runs(self):
         scenes = train.SCENES
@@ -50,7 +37,6 @@ class PaperRelease(unittest.TestCase):
             run = json.loads(buf.getvalue())
             q = run["quota"]
             self.assertEqual(run["gate"], "analytic")
-            self.assertNotIn("in_dim", run["config"])
             self.assertEqual(run["config"]["lambda_stab"], .95)
             self.assertEqual(run["config"]["tau_ent"], .2)
             self.assertEqual(run["max_sortie_frames"], 0 if key=="Gymnasium" else 168)
@@ -60,35 +46,11 @@ class PaperRelease(unittest.TestCase):
             self.assertEqual(q["phase2_base"], 5 * scene["splits"]["base_train"])
             self.assertEqual(q["phase2_update"], 5 * scene["splits"]["update_train"])
 
-    def test_archived_checkpoints_are_separate(self):
-        archive = release_files.BENCHMARK
-        self.assertEqual(archive["mean_full_mesh_f1_pct"], 46.22)
-        gym = next(s for s in archive["scenes"] if s["name"] == "Gymnasium")
-        self.assertEqual(gym["continual_30k_metrics"]["gaussian_count"], 26541693)
-        self.assertEqual(gym["continual_30k_metrics"]["Full_Mesh_F1_pct"], 57.18)
-        self.assertEqual(release_files.ARCHIVE_MANIFEST.name, train.MANIFEST["checkpoint_archive"]["manifest"])
-        for scene in archive["scenes"]:
-            current = train.SCENES[scene["name"]]
-            for key in ("initial_100k_metrics", "primary_exposures", "splits", "tau_meters"):
-                self.assertEqual(current[key], scene[key])
-            self.assertNotIn("continual_30k_ckpt", current["archive_names"])
-            self.assertIn(scene["name"] + "/continual_30k/plasticity_net.pt", release_files.CHECKPOINTS)
-
-    def test_control_modes_do_not_change_default(self):
-        for mode in ("mlp", "none", "analytic"):
-            with self.subTest(mode=mode):
-                buf = io.StringIO()
-                args = ["--initial-checkpoint", "init", "--output-dir", "out", "--dry-run"]
-                with contextlib.redirect_stdout(buf):
-                    train.main(args if mode == "analytic" else args + ["--gate", mode])
-                run = json.loads(buf.getvalue())
-                self.assertEqual(run["gate"], mode)
-                config = run["config"]
-                self.assertEqual("in_dim" in config, mode == "mlp")
-                self.assertEqual(config["gamma_pos_max"], 1 if mode == "none" else 3.5)
-                if mode == "mlp":
-                    self.assertEqual(config["in_dim"], 8)
-                    self.assertEqual(config, release_files.BENCHMARK["default_method_config"]["stage3_gate_config"])
+    def test_base_checkpoints(self):
+        self.assertEqual(release_files.BENCHMARK, train.MANIFEST)
+        expected = {f"{sc}/initial_100k/iteration_99997/{name}.pt" for sc in train.SCENES
+                    for name in ("xyz", "opacity", "rotation", "scaling", "parameters", "citygsmvs_state")}
+        self.assertEqual(set(release_files.CHECKPOINTS), expected)
 
     def test_closed_form_results_match_training_defaults(self):
         ref = json.loads((train.ROOT / "configs/closed_form_results.json").read_text())
@@ -113,7 +75,6 @@ class PaperRelease(unittest.TestCase):
                 for key in ("B_PSNR", "U_PSNR", "Overall_PSNR", "Overall_SSIM", "Overall_LPIPS"):
                     self.assertEqual(current[key], round(scores[key], 2 if key.endswith("PSNR") else 3))
                 self.assertEqual(scores["Gaussians_M"], scores["gaussian_count"] / 1e6)
-                self.assertAlmostEqual(scores["Time_s"], scores["training_s"] + scores["chrono_s"])
         for k, value in ref["macro_mean"].items():
             self.assertAlmostEqual(value, sum(s[k] for s in ref["scenes"].values()) / len(ref["scenes"]))
         mean = ref["macro_mean"]
@@ -153,19 +114,21 @@ class PaperRelease(unittest.TestCase):
                 (proto/f"{key}.txt").write_text("\n".join(names))
             out = d/"output"
             args = ["--initial-checkpoint", str(d), "--dataset-root", str(d), "--output-dir", str(out)]
-            with patch("continual_gs.closed_loop.worker.run_continual_worker") as worker:
-                train.main([*args, "--no-chrono-solar"])
-                inspect.signature(run_continual_worker).bind(**worker.call_args.kwargs)
-                self.assertEqual(worker.call_args.kwargs["gate_mode"], "analytic")
-                for mode in ("mlp", "none"):
-                    train.main([*args, "--no-chrono-solar", "--gate", mode])
-                    self.assertEqual(worker.call_args.kwargs["gate_mode"], mode)
-            out.mkdir()
-            with patch.object(train.subprocess, "run") as launch, patch(
+            with patch.object(train.multiprocessing, "get_context") as launch, patch(
                 "continual_gs.closed_loop.chrono_solar_hooks.run_phase2_chrono_mm_consolidation",
                 return_value={}) as mm:
+                worker = launch.return_value.Process.return_value
+                worker.start.side_effect = out.mkdir
+                worker.exitcode = 0
                 train.main(args)
-                self.assertIn("--no-chrono-solar", launch.call_args.args[0])
+                launch.assert_called_once_with("spawn")
+                worker.join.assert_called_once_with()
+                task = launch.return_value.Process.call_args.kwargs
+                self.assertIs(task["target"], run_continual_worker)
+                inspect.signature(run_continual_worker).bind(**task["kwargs"])
+                self.assertEqual(task["kwargs"]["seed_ply"], scene/"training/seeds.ply")
+                self.assertEqual(task["kwargs"]["gate_config"], train.DEFAULTS["stage3_gate_config"])
+                self.assertEqual(task["kwargs"]["quota"], mm.call_args.kwargs["quota"])
                 inspect.signature(run_phase2_chrono_mm_consolidation).bind(**mm.call_args.kwargs)
                 self.assertEqual(mm.call_args.kwargs["pre_snap_dir"].name, "iteration_29997")
                 self.assertEqual(mm.call_args.kwargs["quota"]["phase2_base"], 7240)

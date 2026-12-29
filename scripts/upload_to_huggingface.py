@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the archived MLP release and shared inputs to the manually gated repositories."""
+"""Publish CrabCity inputs and BASE checkpoints to the manually gated repositories."""
 from __future__ import annotations
 
 import argparse
@@ -104,7 +104,7 @@ def install_resilient_hf_http_and_parallel_s3(max_part_workers: int = 6) -> None
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 from release_files import (
-    ARCHIVE_MANIFEST, CHECKPOINTS, CONFIG, LOCAL_CKPT_SLUGS, SCENES, scene_inputs, sha256_file,
+    BENCHMARK_MANIFEST, CHECKPOINTS, CONFIG, LOCAL_CKPT_SLUGS, SCENES, scene_inputs, sha256_file,
 )
 
 
@@ -167,7 +167,7 @@ def resolve_lidar_ply(scene_dir: Path, scene: str, mode: str) -> tuple[Path, Pat
 
 def collect_scene_plan(local_ssd_root: Path, workspace_masks_root: Path | None, scene: str, lidar_mode: str) -> dict:
     sdir = local_ssd_root / scene
-    init_slug, row4_slug = LOCAL_CKPT_SLUGS[scene]
+    init_slug = LOCAL_CKPT_SLUGS[scene]
 
     aligned_dir = sdir / "dataset/aligned_source/sparse/0"
     images_dir = sdir / "dataset/images_4"
@@ -183,10 +183,6 @@ def collect_scene_plan(local_ssd_root: Path, workspace_masks_root: Path | None, 
             mask_dir = cand
 
     init_ckpt_dir = sdir / "outputs" / init_slug / "saved_tensors_pre_mutation/iteration_99997"
-    row4_dir = sdir / "outputs/runs_30000_combine" / row4_slug
-    row4_ckpt_dir = row4_dir / "saved_tensors_pre_mutation/iteration_29997"
-    row4_pyr = row4_dir / "chrono_solar_pyramid.pt"
-    row4_stats = row4_dir / "chrono_mm_stats.json"
 
     return {
         "scene": scene,
@@ -199,10 +195,6 @@ def collect_scene_plan(local_ssd_root: Path, workspace_masks_root: Path | None, 
         "roi_crop_json": roi_crop_json,
         "mask_dir": mask_dir,
         "init_ckpt_dir": init_ckpt_dir,
-        "row4_ckpt_dir": row4_ckpt_dir,
-        "row4_pyr": row4_pyr,
-        "gate": row4_dir.parent / "combine_row3b_nsp_v2_stitch_b/plasticity_net.pt",
-        "row4_stats": row4_stats,
     }
 
 
@@ -223,12 +215,7 @@ def audit_plans(plans: list[dict], target: str) -> None:
             + dir_bytes(pl["man_upd"])
             + (dir_bytes(pl["mask_dir"]) if pl["mask_dir"] else 0)
         )
-        b_ck = (
-            dir_bytes(pl["init_ckpt_dir"])
-            + dir_bytes(pl["row4_ckpt_dir"])
-            + dir_bytes(pl["row4_pyr"])
-            + dir_bytes(pl["row4_stats"])
-        )
+        b_ck = dir_bytes(pl["init_ckpt_dir"])
         tot_ds += b_ds
         tot_ckpt += b_ck
 
@@ -236,14 +223,12 @@ def audit_plans(plans: list[dict], target: str) -> None:
             for k in ("aligned_dir", "images_dir", "man_base", "man_upd", "lidar_ply", "roi_crop_json"):
                 if not pl[k].exists():
                     missing.append(f"{sc}:{k} -> {pl[k]}")
-        if target in ("all", "checkpoints"):
-            for k in ("init_ckpt_dir", "row4_ckpt_dir", "row4_pyr", "gate"):
-                if not pl[k].exists():
-                    missing.append(f"{sc}:{k} -> {pl[k]}")
+        if target in ("all", "checkpoints") and not pl["init_ckpt_dir"].is_dir():
+            missing.append(f"{sc}:init_ckpt_dir -> {pl['init_ckpt_dir']}")
 
         print(
             f"  {sc:19s} | Dataset={fmt_gib(b_ds):>9s} (LiDAR .ply={fmt_gib(dir_bytes(pl['lidar_ply'])):>8s}) "
-            f"| Checkpoints (Init+30k)={fmt_gib(b_ck):>9s}",
+            f"| Checkpoints (BASE)={fmt_gib(b_ck):>9s}",
             flush=True,
         )
     print("-" * 92, flush=True)
@@ -284,7 +269,7 @@ def release_metadata(kind):
     from huggingface_hub import CommitOperationAdd
     hashes = "checkpoint_sha256.json" if kind == "model" else "training_inputs_sha256.json"
     return [CommitOperationAdd("README.md", release_card(kind)),
-            CommitOperationAdd("crabcity_benchmark_manifest.json", ARCHIVE_MANIFEST),
+            CommitOperationAdd("crabcity_benchmark_manifest.json", BENCHMARK_MANIFEST),
             CommitOperationAdd(hashes, CONFIG / hashes)]
 
 
@@ -313,17 +298,12 @@ def upload_checkpoint_scenes(api, plans, repo_id, private):
         for name in CHECKPOINTS:
             if name.startswith(sc + "/initial_100k/"):
                 paths[name] = pl["init_ckpt_dir"] / Path(name).name
-            elif name == sc + "/continual_30k/plasticity_net.pt":
-                paths[name] = pl["gate"]
-            elif name.startswith(sc + "/continual_30k/"):
-                paths[name] = pl["row4_pyr"].parent / name.split("/", 2)[2]
         paths[f"{sc}/initial_100k/iteration_99997/snapshot.json"] = pl["init_ckpt_dir"] / "snapshot.json"
-        paths[f"{sc}/continual_30k/chrono_mm_stats.json"] = pl["row4_stats"]
     operations = list(changed_files(paths, existing, CHECKPOINTS))
     verify_coverage(existing, paths, CHECKPOINTS)
     return api.create_commit(repo_id=repo_id, repo_type="model", parent_commit=parent,
                              operations=operations + release_metadata("model"),
-                             commit_message="Publish verified 8-D Bi-Dir NSP-Net checkpoints and metrics")
+                             commit_message="Publish verified BASE checkpoints")
 
 
 def verify_coverage(existing, paths, expected, download=None):
@@ -379,7 +359,7 @@ def upload_dataset_scenes(api, plans, repo_id, private, temp_dir, lidar_mode, in
                 operations.append(op)
     return api.create_commit(repo_id=repo_id, repo_type="dataset", parent_commit=parent,
                              operations=operations + release_metadata("dataset"),
-                             commit_message="Publish training inputs and evaluation masks for the 8-D release")
+                             commit_message="Publish training inputs and evaluation masks for CrabCity")
 
 
 def main() -> int:

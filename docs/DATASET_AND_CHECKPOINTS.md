@@ -49,28 +49,15 @@ The loader reconstructs FP16 inverse depths losslessly by cumulatively summing t
 
 Download the dataset and `initial_100k/iteration_99997` for each scene. The default analytic gate needs no network weights. The training command writes `geometry_stats.json`, `saved_tensors_pre_mutation/iteration_29997/`, `chrono_solar_pyramid.pt` and `chrono_mm_stats.json` under your output directory. Evaluate the tensors and pyramid from that run together.
 
-## Downloadable checkpoints
+## Verify the training inputs and BASE checkpoints
 
-The Hub archive contains the shared BASE checkpoints and the previous 8-D MLP updates. See the [archived manifest](https://github.com/dengyangyan0210/CrabCity-ContinualGS/blob/main/configs/archived_mlp_manifest.json) for the matching scores.
-
-```text
-<scene>/
-  initial_100k/iteration_99997/
-  continual_30k/
-    saved_tensors_pre_mutation/iteration_29997/
-    plasticity_net.pt                    Learned 8-D gate, configuration and diagnostics
-    chrono_solar_pyramid.pt
-    chrono_mm_stats.json
-```
-
-Each iteration directory contains `xyz.pt`, `opacity.pt`, `rotation.pt`, `scaling.pt` and `parameters.pt`. Keep the updated tensors and appearance pyramid from the same release. The archive verifier expects the complete scene download, including the archived `continual_30k` model. To verify it, run the following after extracting the images and setting the paths in the training guide.
+After extracting the images, check that `<scene>/initial_100k/iteration_99997/` contains `xyz.pt`, `opacity.pt`, `rotation.pt`, `scaling.pt`, `parameters.pt` and `citygsmvs_state.pt`. With `CRABCITY_ROOT` and `CHECKPOINT_ROOT` set as in the training guide, run the following command.
 
 ```bash
-hf download yangyan0210/CrabCity-ContinualGS-Checkpoints --include 'Gymnasium/continual_30k/*' --local-dir "$CHECKPOINT_ROOT"
 python scripts/package_and_verify_release.py --mode verify --scenes Gymnasium
 ```
 
-The verification step checks the archive hashes. A local closed-form training run has its own output directory and does not require this additional download.
+The verifier checks the image lists and file layout, then validates the indexed training files, masks and BASE weights against their SHA-256 checksums.
 
 ## Evaluation
 

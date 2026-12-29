@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inspect, package or verify shared CrabCity inputs and the archived MLP checkpoints."""
+"""Inspect, package or verify shared CrabCity inputs and BASE checkpoints."""
 from __future__ import annotations
 
 import argparse
@@ -60,12 +60,9 @@ def run_verify(dataset_root: Path, checkpoint_root: Path, scenes: list[str]) -> 
             failures += 1
 
         init_dir = checkpoint_root / sc / "initial_100k/iteration_99997"
-        upd_dir = checkpoint_root / sc / "continual_30k/saved_tensors_pre_mutation/iteration_29997"
-        pyr = checkpoint_root / sc / "continual_30k/chrono_solar_pyramid.pt"
         ok_i, msg_i = check_tensor_dir(init_dir)
-        ok_u, msg_u = check_tensor_dir(upd_dir)
-        print(f"[{sc}] Initial 100k: {msg_i} | Continual 30k: {msg_u}, chrono_pyramid={pyr.is_file()}")
-        if not (ok_i and ok_u and pyr.is_file()):
+        print(f"[{sc}] Initial 100k: {msg_i}")
+        if not ok_i:
             failures += 1
     return 0 if failures == 0 else 1
 
@@ -73,16 +70,13 @@ def run_verify(dataset_root: Path, checkpoint_root: Path, scenes: list[str]) -> 
 def run_inspect(local_ssd_root: Path, scenes: list[str]) -> int:
     failures = 0
     for sc in scenes:
-        init_slug, row4_slug = LOCAL_SLUG_MAP[sc]
+        init_slug = LOCAL_SLUG_MAP[sc]
         sdir = local_ssd_root / sc
         init_dir = sdir / "outputs" / init_slug / "saved_tensors_pre_mutation/iteration_99997"
-        row4_dir = sdir / "outputs/runs_30000_combine" / row4_slug
         ok_i, msg_i = check_tensor_dir(init_dir)
-        ok_u, msg_u = check_tensor_dir(row4_dir / "saved_tensors_pre_mutation/iteration_29997")
-        pyr = row4_dir / "chrono_solar_pyramid.pt"
         ds_ok = (sdir / "dataset/aligned_source").is_dir() and (sdir / "dataset/images_4").is_dir()
-        print(f"[{sc:19s}] dataset={ds_ok} | init_100k={msg_i} | row4_30k={msg_u} | pyramid={pyr.is_file()}")
-        if not (ds_ok and ok_i and ok_u and pyr.is_file()):
+        print(f"[{sc:19s}] dataset={ds_ok} | init_100k={msg_i}")
+        if not (ds_ok and ok_i):
             failures += 1
     return 0 if failures == 0 else 1
 
@@ -97,12 +91,10 @@ def make_tar(out_tar: Path, arc_items: list[tuple[Path, str]]) -> str:
 
 
 def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str], inputs_root: Path) -> int:
-    by_name = {s["name"]: s for s in BENCHMARK["scenes"]}
     checksums: list[str] = []
 
     for sc in scenes:
-        spec = by_name[sc]
-        init_slug, row4_slug = LOCAL_SLUG_MAP[sc]
+        init_slug = LOCAL_SLUG_MAP[sc]
         sdir = local_ssd_root / sc
         inputs = scene_inputs(sc, sdir / "manifests/update_gauu_ratio01_citygsmvs_100k_v2/update_eval.txt")
         errors = check_files(inputs_root, sc, inputs)
@@ -144,21 +136,6 @@ def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str], inputs_r
         print(f"[PACKAGE] {t_init} ...")
         h3 = make_tar(t_init, [(init_dir, f"{sc}/initial_100k/iteration_99997")])
         checksums.append(f"{h3}  checkpoints/{sc}/{t_init.name}")
-
-        # 4. Continual 30k checkpoint + Chrono-Solar pyramid
-        row4_dir = sdir / "outputs/runs_30000_combine" / row4_slug
-        t_upd = out_dir / "checkpoints" / sc / f"{sc}_continual_30k.tar.gz"
-        print(f"[PACKAGE] {t_upd} ...")
-        h4 = make_tar(
-            t_upd,
-            [
-                (row4_dir / "saved_tensors_pre_mutation/iteration_29997", f"{sc}/continual_30k/saved_tensors_pre_mutation/iteration_29997"),
-                (row4_dir / "chrono_solar_pyramid.pt", f"{sc}/continual_30k/chrono_solar_pyramid.pt"),
-                (row4_dir.parent / "combine_row3b_nsp_v2_stitch_b/plasticity_net.pt", f"{sc}/continual_30k/plasticity_net.pt"),
-                (row4_dir / "chrono_mm_stats.json", f"{sc}/continual_30k/chrono_mm_stats.json"),
-            ],
-        )
-        checksums.append(f"{h4}  checkpoints/{sc}/{t_upd.name}")
 
     sum_file = out_dir / "SHA256SUMS.txt"
     sum_file.write_text("\n".join(checksums) + "\n", encoding="utf-8")

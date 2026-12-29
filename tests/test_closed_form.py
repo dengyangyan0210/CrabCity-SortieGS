@@ -1,4 +1,4 @@
-"""Exercise all three NSP controls through the real hook lifecycle with CPU stand-ins for CUDA."""
+"""Test closed-form plasticity and seed injection with CPU stand-ins for CUDA."""
 from __future__ import annotations
 
 import io
@@ -8,12 +8,11 @@ from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
 
 from torch import nn
-from continual_gs.plasticity.plasticity_net import (
-    NSPConfig, build_nsp_features, compute_nsp_potentials, compute_nsp_variational_loss,
-)
+from continual_gs.plasticity.closed_form import NSPConfig, compute_nsp_potentials
 from continual_gs.closed_loop import nsp_grow_hooks as hooks
 
 class MockSplitAdam:
@@ -145,7 +144,7 @@ class MockOffloadModel:
         )
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
-        raise AssertionError("Native split should be overridden by excess_grow_hooks")
+        raise AssertionError("The plasticity hook should override native splitting")
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size):
         grads = self.xyz_gradient_accum / self.denom.clamp_min(1)
@@ -156,28 +155,21 @@ class MockOffloadModel:
             self.prune_points(prune_mask)
 
 
-class TestNSPControls(unittest.TestCase):
-    def test_conditional_minimizer(self):
-        # The feature stores the footprint ratio, but the potentials use both radii.
+class TestClosedFormPlasticity(unittest.TestCase):
+    def test_projected_radii_affect_plasticity(self):
         cfg = NSPConfig(tau_ent=.2, lambda_stab=.95)
         one = torch.ones(2)
         radius = torch.tensor([1., 10.])
         grad = cfg.grad_threshold * one
         hist, opacity = one.bool(), .8 * one
-        z = build_nsp_features(hist, opacity, one, one, radius, radius, grad, grad, grad, one)
-        torch.testing.assert_close(z[0], z[1])
         omega, demand = compute_nsp_potentials(hist, opacity, one, radius, radius, grad, grad, grad)
         target = (demand - cfg.lambda_stab * omega) / cfg.tau_ent
         torch.testing.assert_close(target.sigmoid(), torch.tensor([.4917, .1771]), atol=5e-5, rtol=0)
-        logit = target.mean().requires_grad_()
-        loss = compute_nsp_variational_loss(logit.expand(2), omega, demand, cfg)
-        loss.backward()
-        self.assertAlmostEqual(logit.grad.item(), 0., places=6)
-        self.assertGreater(abs(logit.sigmoid() - target.sigmoid().mean()).item(), .02)
 
-    def exercise(self, mode):
-        cfg = NSPConfig(lambda_stab=.95, tau_ent=.2, gamma_geo_min=.25, gamma_pos_max=3.5,
-                        gamma_cov_max=1.15, unconsolidated_prior=.75)
+    def test_seed_growth_and_cache(self):
+        cfg = NSPConfig()
+        seeds = dict(count=1, xyz_np=np.zeros((1, 3)), log_scale_np=np.zeros((1, 3)),
+                     logit_opacity=0., params_np=np.zeros((1, 48)))
         args = SimpleNamespace(disable_auto_densification=False, densify_until_iter=32, prealloc_capacity=0)
         utils = SimpleNamespace(get_args=lambda: args, get_cur_iter=lambda: step, get_log_file=io.StringIO)
         engine = SimpleNamespace(pipeline_forward_one_step_shs_inplace=Mock(), rasterize_to_pixels=Mock(),
@@ -185,14 +177,15 @@ class TestNSPControls(unittest.TestCase):
         ext = Mock()
         state = {}
         rng_state = torch.random.get_rng_state()
-        with redirect_stdout(io.StringIO()), \
+        kernels = SimpleNamespace(selective_adam_update=Mock())
+        with redirect_stdout(io.StringIO()), patch.dict(sys.modules, clm_kernels=kernels), \
                 patch("continual_gs.plasticity.plasticity_adam_ext.get_plasticity_adam_ext", return_value=ext), \
                 patch.object(hooks, "densify_and_split_long_axis"), \
                 patch.object(hooks, "compute_nsp_densification_scores",
                              wraps=hooks.compute_nsp_densification_scores) as scores, \
-                hooks.nsp_grow_hooks(MockOffloadModel, engine, utils, set(), set(), None, [29], state,
-                                     cfg=cfg, gate_mode=mode, gate_seed=0):
-            model = MockOffloadModel(3, torch.device("cpu"))
+                hooks.nsp_grow_hooks(MockOffloadModel, engine, utils, set(), set(), seeds, [29], state,
+                                     cfg=cfg):
+            model = MockOffloadModel(2, torch.device("cpu"))
             model.load_tensors()
             model.training_setup()
             adam = model.optimizer.gpu_adam
@@ -202,7 +195,7 @@ class TestNSPControls(unittest.TestCase):
                 p.grad = torch.ones_like(p)
                 adam.state[p] = {}
             # Historical, co-visible with fallback BASE gradient, and an unseen seed.
-            model.nsp_is_hist[2] = False
+            self.assertEqual(model.nsp_is_hist.tolist(), [True, True, False])
             model.nsp_cnt_b[:2] = 1
             model.nsp_online_cnt_b[0] = 1
             model.nsp_rad_b[1] = 3.
@@ -218,15 +211,11 @@ class TestNSPControls(unittest.TestCase):
             first = model.nsp_live_p.clone()
             calls = ext.plasticity_selective_adam_update.call_args_list
             self.assertEqual(len(calls), 3)
-            if mode == "analytic":
-                expected = torch.sigmoid(torch.tensor([-.95 * .5, 1. - .35 - .95 * .5 * 4/6, .75]) / .2)
-                torch.testing.assert_close(first, expected.half())
-                self.assertEqual(calls[0].args[10:13], (.25, 3.25, True))
-                self.assertAlmostEqual(calls[1].args[11], .9)
-                self.assertFalse(calls[1].args[12])
-            if mode == "none":
-                self.assertTrue(torch.all(first == 1))
-                self.assertTrue(all(call.args[10:12] == (1., 0.) for call in calls))
+            expected = torch.sigmoid(torch.tensor([-.95 * .5, 1. - .35 - .95 * .5 * 4/6, .75]) / .2)
+            torch.testing.assert_close(first, expected.half())
+            self.assertEqual(calls[0].args[10:13], (.25, 3.25, True))
+            self.assertAlmostEqual(calls[1].args[11], .9)
+            self.assertFalse(calls[1].args[12])
             model.nsp_ema_au[1] = 0
             model.nsp_ema_gu[1] = 0
             for step in range(5, 29, 4):
@@ -234,34 +223,20 @@ class TestNSPControls(unittest.TestCase):
                 torch.testing.assert_close(model.nsp_live_p, first)
             step = 29
             adam.step(visibility=mask)
-            if mode == "analytic":
-                self.assertLess(model.nsp_live_p[1].item(), .5)
+            self.assertLess(model.nsp_live_p[1].item(), .5)
             model.densify_and_prune(1., .005, 1., None)
             torch.testing.assert_close(scores.call_args.args[0].half(), model.nsp_live_p)
-            if mode == "none":
-                self.assertEqual(scores.call_args.kwargs["eta_topo_max"], 1.)
             step = 33
             adam.step(visibility=mask)
             self.assertIsNone(model.nsp_is_hist)
             self.assertIs(model.nsp_cached_p, calls[-1].args[5])
             self.assertTrue(torch.equal(torch.random.get_rng_state(), rng_state))
             diag = state["nsp_final_diagnostics"]
-            self.assertEqual(diag["gate_mode"], mode)
-            self.assertEqual("in_dim" in diag["gate_config"], mode == "mlp")
+            self.assertEqual(diag["gate_mode"], "analytic")
             self.assertEqual(diag["gate_active_steps"], 8)
-            self.assertEqual(diag["gate_train_steps"], 8 if mode == "mlp" else 0)
-            self.assertEqual(diag["gate_params"], 1393 if mode == "mlp" else 0)
+            self.assertEqual(diag["gate_train_steps"], 0)
+            self.assertEqual(diag["gate_params"], 0)
 
-    def test_matched_hooks(self):
-        # Restore only the mocked module. AdamW imports its own modules lazily.
-        if "clm_kernels" in sys.modules:
-            self.addCleanup(sys.modules.__setitem__, "clm_kernels", sys.modules["clm_kernels"])
-        else:
-            self.addCleanup(sys.modules.pop, "clm_kernels")
-        sys.modules["clm_kernels"] = SimpleNamespace(selective_adam_update=Mock())
-        for mode in ("none", "analytic", "mlp"):
-            with self.subTest(mode=mode):
-                self.exercise(mode)
 
 
 if __name__ == "__main__":
