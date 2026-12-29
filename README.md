@@ -64,15 +64,15 @@ The [per-scene scores](configs/closed_form_results.json) include the two mesh pr
 
 Both the [dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS) and [checkpoints](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints) require manual approval. Request access on each page and sign in with the approved account. The six scenes contain 9,674 calibrated UAV images and pre-aligned, 0.35 m voxel-downsampled LiDAR geometry. See the [data guide](docs/DATASET_AND_CHECKPOINTS.md) for file layout and access instructions.
 
-| Scene | `BASE` Train / Eval | `UPDATE` Train / Eval | Shared / New Sparse (%) | Surveyed DSM (`B` / `U` / `New` $\text{km}^2$) | Metric $\tau$ (m) | RGB + SfM Size | LiDAR GT (`.ply`) | Scene Link |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Gymnasium** | 1,448 / 181 | 430 / 54 | 36.6 / 63.4 | 1.331 / 0.813 / 0.073 | 0.3446 | 2.98 GiB | 0.69 GiB (`30.9M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/Gymnasium) |
-| **OfficeBuilding** | 948 / 119 | 176 / 22 | 31.1 / 68.9 | 1.056 / 0.435 / 0.024 | 0.3420 | 1.82 GiB | 0.67 GiB (`30.2M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/OfficeBuilding) |
-| **Residential** (`Residentialbuilding`) | 700 / 88 | 374 / 47 | 17.9 / 82.1 | 1.484 / 0.935 / 0.154 | 0.3448 | 1.66 GiB | 1.05 GiB (`46.8M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/Residentialbuilding) |
-| **Campus** (`campus`) | 750 / 94 | 267 / 34 | 32.4 / 67.6 | 0.736 / 0.596 / 0.157 | 0.3579 | 1.53 GiB | 0.39 GiB (`17.4M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/campus) |
-| **Wetland Park** (`park`) | 1,367 / 171 | 447 / 56 | 28.3 / 71.7 | 1.219 / 0.607 / 0.125 | 0.3473 | 2.85 GiB | 0.80 GiB (`35.8M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/park) |
-| **Forest** (`forest`) | 1,250 / 157 | 439 / 55 | 20.6 / 79.4 | 0.809 / 0.451 / 0.227 | 0.3429 | 1.77 GiB | 1.09 GiB (`48.7M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/forest) |
-| **Total (6 Scenes)** | **6,463 / 810** | **2,133 / 268** | — | **6.635 / 3.837 / 0.760** | — | **12.61 GiB** | **4.69 GiB (`209.8M` pts)** | **[Hugging Face Hub](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS)** |
+| Scene | `BASE` Train / Eval | `UPDATE` Train / Eval | Shared / New Sparse (%) | RGB + SfM Size | LiDAR GT (`.ply`) | Scene Link |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Gymnasium** | 1,448 / 181 | 430 / 54 | 36.6 / 63.4 | 2.98 GiB | 0.69 GiB (`30.9M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/Gymnasium) |
+| **OfficeBuilding** | 948 / 119 | 176 / 22 | 31.1 / 68.9 | 1.82 GiB | 0.67 GiB (`30.2M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/OfficeBuilding) |
+| **Residential** (`Residentialbuilding`) | 700 / 88 | 374 / 47 | 17.9 / 82.1 | 1.66 GiB | 1.05 GiB (`46.8M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/Residentialbuilding) |
+| **Campus** (`campus`) | 750 / 94 | 267 / 34 | 32.4 / 67.6 | 1.53 GiB | 0.39 GiB (`17.4M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/campus) |
+| **Wetland Park** (`park`) | 1,367 / 171 | 447 / 56 | 28.3 / 71.7 | 2.85 GiB | 0.80 GiB (`35.8M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/park) |
+| **Forest** (`forest`) | 1,250 / 157 | 439 / 55 | 20.6 / 79.4 | 1.77 GiB | 1.09 GiB (`48.7M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/forest) |
+| **Total (6 Scenes)** | **6,463 / 810** | **2,133 / 268** | — | **12.61 GiB** | **4.69 GiB (`209.8M` pts)** | **[Hugging Face Hub](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS)** |
 
 **Full-scene F1** uses the native metric frame (T = I), mesh vertices and V + F area-weighted samples. **Update-ROI F1** follows the separate CityGaussianV2 mesh protocol with V + F evenly spaced surface samples and three-stage similarity ICP inside the crop. Both use seed 20260819, voxel size τ/2 and a strict distance threshold of τ. The benchmark manifest gives unrounded per-scene tolerances in metres. The two columns use different registration and sampling procedures.
 
