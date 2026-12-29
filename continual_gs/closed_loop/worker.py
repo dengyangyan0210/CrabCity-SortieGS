@@ -1,4 +1,4 @@
-"""Geometry update with depth-guided seeds, Bi-Dir NSP-Net and co-visibility replay."""
+"""Geometry update with depth-guided seeds, closed-form plasticity and co-visibility replay."""
 from contextlib import ExitStack
 import json
 import os
@@ -147,7 +147,7 @@ def build_train_argv(backbone, output, initial, capacity, iters, inp):
 
 
 def run_continual_worker(*, scene_dir, initial_checkpoint, seed_ply, clm_backbone_root,
-                         output_dir, gate_config, quota, prealloc_capacity):
+                         output_dir, gate_config, quota, prealloc_capacity, gate_mode="analytic"):
     """Run in a dedicated process. CLM sets global state and uses the first visible GPU."""
     out_dir = output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -231,7 +231,8 @@ def run_continual_worker(*, scene_dir, initial_checkpoint, seed_ply, clm_backbon
                 model, engine, native_utils, base_stems=base_stems, update_stems=update_stems,
                 seed_pack=seed_pack, expected_events=expected_events, state=state,
                 cfg=NSPConfig(**gate_config), base_views=base_views,
-                citygsmvs_rendering=citygsmvs_rendering, save_net_dir=out_dir))
+                citygsmvs_rendering=citygsmvs_rendering, save_net_dir=out_dir,
+                gate_mode=gate_mode, gate_seed=None if gate_mode == "mlp" else 0))
             runpy.run_path(str(clm_backbone_root / "train.py"), run_name="__main__")
     finally:
         tud.RandomSampler, sys.argv = old_sampler, old_argv
@@ -243,6 +244,15 @@ def run_continual_worker(*, scene_dir, initial_checkpoint, seed_ply, clm_backbon
     for name in ("xyz", "opacity", "rotation", "scaling", "parameters"):
         if not (snap / f"{name}.pt").is_file():
             raise FileNotFoundError(snap / f"{name}.pt")
-    report = dict(gate=gate_config, primary=sampler_records, auxiliary=aux_records)
+    diag = state.get("nsp_final_diagnostics")
+    if diag is not None and diag["gate_mode"] != gate_mode:
+        raise RuntimeError("The executed gate differs from the requested gate")
+    if gate_mode == "analytic":
+        if iters > 1804 and not diag:
+            raise RuntimeError("Missing final gate diagnostics")
+        if state.get("gate_train_steps", 0) or state.get("nsp_param_count", 0):
+            raise RuntimeError("The closed-form gate must run without a network")
+    report = dict(gate_mode=gate_mode, gate=gate_config, gate_diagnostics=diag,
+                  primary=sampler_records, auxiliary=aux_records)
     (out_dir / "geometry_stats.json").write_text(json.dumps(report, indent=2) + "\n")
     return snap

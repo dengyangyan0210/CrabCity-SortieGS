@@ -557,6 +557,7 @@ def run_phase2_chrono_mm_consolidation(
     quota: dict,
     warm_W34: dict[str, torch.Tensor] | None = None,
     seed: int = 42,
+    max_sortie_frames: int = 168,
 ) -> dict:
     """Execute Phase II Sortie-Streaming 2-Scale (`2.5m + 0.35m`) + Canonical 1px `sh0`
     Majorization-Minimization Consolidation using STRICTLY `quota['phase2_base']` Base exposures
@@ -574,7 +575,7 @@ def run_phase2_chrono_mm_consolidation(
 
     train_all = list(base_train_names) + list(update_train_names)
     base_set = set(base_train_names)
-    sortie_meta = build_disjoint_sortie_knots(train_all, frames_per_knot=12.0)
+    sortie_meta = build_disjoint_sortie_knots(train_all, frames_per_knot=12.0, max_sortie_frames=max_sortie_frames)
     sortie_specs = sortie_meta["sorties"]
     view_s_knot = {nm: query_sortie_knot(sortie_meta, nm) for nm in train_all}
 

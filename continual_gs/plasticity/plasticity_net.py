@@ -1,18 +1,8 @@
 #!/usr/bin/env python3
-"""Lightweight Neural Stability-Plasticity Gate (`NSP-Net` / `PlasticityNet`) for Continual 3DGS.
+"""Per-Gaussian stability, refinement demand and densification scores.
 
-Replaces hand-crafted region thresholds, multi-parameter excess subtraction rules, and
-parent-retaining split heuristics with a single ~1.4k-parameter MLP `f_theta(z_i) -> p_i in (0, 1)`
-trained online directly from the alternating `BASE` / `UPDATE` camera stream.
-
-A single continuous scalar plasticity `p_i = f_theta(z_i)` unifies all primitive regimes:
-  (1) Pure Historical (`Pure_B`): `p_i -> 0` -> stabilizes 3D geometry & suppresses bloat;
-  (2a) Consistent Co-Visible (`Shared`): free SH appearance adaptation while `p_i -> 0`
-       anchors 3D geometry & prevents redundant cloning/splitting;
-  (2b) Discrepant or Under-Resolved Co-Visible (`Shared` / horizon coarse splats): `p_i -> 1`
-       unlocks full 3D geometric reshaping and clean LAS delete-parent splitting;
-  (3) Newly Seeded Extension (`G_seed` & spawned children): `p_i -> 1` recovers full
-       `GDAGS + LAS` densification for high-frequency detail reconstruction.
+The analytic gate uses compute_nsp_potentials directly. The 8-D feature
+encoder, PlasticityNet and variational loss support the learned control.
 """
 from __future__ import annotations
 

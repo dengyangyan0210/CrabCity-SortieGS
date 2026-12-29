@@ -14,9 +14,9 @@
 
 ## Access
 
-Request access on this page and wait for manual approval. The [model repository](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints) has its own approval process. See the [code and commands](https://github.com/dengyangyan0210/CrabCity-ContinualGS) for installation, downloads and evaluation.
+Request access on the [dataset page](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS) and the [checkpoint page](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints). Both requests require manual approval. The [training and evaluation guide](https://github.com/dengyangyan0210/CrabCity-ContinualGS#run-gymnasium) gives the commands.
 
-The six scenes are `Gymnasium`, `OfficeBuilding`, `Residentialbuilding`, `campus`, `park` and `forest`. The [benchmark manifest](https://github.com/dengyangyan0210/CrabCity-ContinualGS/blob/main/configs/crabcity_benchmark_manifest.json) records train/evaluation counts, scene tolerances and 8-D Bi-Dir NSP-Net results. The six-scene mean full-scene Mesh F1 is **46.22%**. The updated Gymnasium checkpoint has **26,541,693 Gaussians** and **57.18% full-scene Mesh F1**.
+The six scenes are `Gymnasium`, `OfficeBuilding`, `Residentialbuilding`, `campus`, `park` and `forest`. The [current benchmark manifest](https://github.com/dengyangyan0210/CrabCity-ContinualGS/blob/main/configs/crabcity_benchmark_manifest.json) covers the closed-form gate and Chrono-Solar. Across these scenes the mean overall PSNR is **27.13 dB**, mean full-scene mesh F1 is **46.18%** and mean update time is **2,431 s**. The Gymnasium closed-form run has **26,114,315 Gaussians** and **57.12% full-scene mesh F1**.
 
 ## Scene layout
 
@@ -45,7 +45,13 @@ The six scenes are `Gymnasium`, `OfficeBuilding`, `Residentialbuilding`, `campus
 
 The loader reconstructs FP16 inverse depths losslessly by cumulatively summing the stored unsigned 16-bit differences along each row and reinterpreting the result as FP16. Training uses the joint observation file for co-visibility and the aligned COLMAP model for camera poses. The masks are used only for held-out RGB and optional depth scoring.
 
-## Checkpoints
+## Training the current method
+
+Download the dataset and `initial_100k/iteration_99997` for each scene. The default analytic gate needs no network weights. The training command writes `geometry_stats.json`, `saved_tensors_pre_mutation/iteration_29997/`, `chrono_solar_pyramid.pt` and `chrono_mm_stats.json` under your output directory. Evaluate the tensors and pyramid from that run together.
+
+## Downloadable checkpoints
+
+The Hub archive contains the shared BASE checkpoints and the previous 8-D MLP updates. See the [archived manifest](https://github.com/dengyangyan0210/CrabCity-ContinualGS/blob/main/configs/archived_mlp_manifest.json) for the matching scores.
 
 ```text
 <scene>/
@@ -57,7 +63,14 @@ The loader reconstructs FP16 inverse depths losslessly by cumulatively summing t
     chrono_mm_stats.json
 ```
 
-Each iteration directory contains `xyz.pt`, `opacity.pt`, `rotation.pt`, `scaling.pt` and `parameters.pt`. Keep the updated tensors and appearance pyramid from the same release. Verify both downloads with `python scripts/package_and_verify_release.py --mode verify --scenes Gymnasium` after extracting the RGB archive.
+Each iteration directory contains `xyz.pt`, `opacity.pt`, `rotation.pt`, `scaling.pt` and `parameters.pt`. Keep the updated tensors and appearance pyramid from the same release. The archive verifier expects the complete scene download, including the archived `continual_30k` model. To verify it, run the following after extracting the images and setting the paths in the training guide.
+
+```bash
+hf download yangyan0210/CrabCity-ContinualGS-Checkpoints --include 'Gymnasium/continual_30k/*' --local-dir "$CHECKPOINT_ROOT"
+python scripts/package_and_verify_release.py --mode verify --scenes Gymnasium
+```
+
+The verification step checks the archive hashes. A local closed-form training run has its own output directory and does not require this additional download.
 
 ## Evaluation
 

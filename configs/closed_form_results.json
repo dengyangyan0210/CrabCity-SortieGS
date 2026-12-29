@@ -1,0 +1,162 @@
+{
+  "gate": "analytic",
+  "gate_params": 0,
+  "gate_train_steps": 0,
+  "gate_config": {
+    "lambda_stab": 0.95,
+    "tau_ent": 0.2,
+    "gamma_geo_min": 0.25,
+    "gamma_pos_max": 3.5,
+    "gamma_cov_max": 1.15,
+    "eta_topo_max": 1.0,
+    "unconsolidated_prior": 0.75,
+    "ema_alpha": 0.25,
+    "grad_threshold": 0.0002,
+    "protect_consolidated_split": false,
+    "protect_consolidated_prune": false
+  },
+  "primary_exposures": 30000,
+  "chrono_passes": 5,
+  "runs_per_scene": 1,
+  "scenes": {
+    "Gymnasium": {
+      "gaussian_count": 26114315,
+      "primary_exposures": {
+        "base": 23119,
+        "update": 6881
+      },
+      "max_sortie_frames": 0,
+      "tau_meters": 0.3445731366405973,
+      "B_PSNR": 28.264422981630506,
+      "U_PSNR": 26.48904596358687,
+      "Overall_PSNR": 27.856464007271544,
+      "Overall_SSIM": 0.8850980758666992,
+      "Overall_LPIPS": 0.20710616749017796,
+      "Native_F1_pct": 57.12,
+      "Time_s": 2057.59,
+      "Gaussians_M": 26.114315,
+      "training_s": 1294.94,
+      "chrono_s": 762.65,
+      "UpdateROI_F1_pct": 60.78900576170857
+    },
+    "OfficeBuilding": {
+      "gaussian_count": 22828140,
+      "primary_exposures": {
+        "base": 25302,
+        "update": 4698
+      },
+      "max_sortie_frames": 168,
+      "tau_meters": 0.3420065973798616,
+      "B_PSNR": 30.13476819771497,
+      "U_PSNR": 29.63926893053764,
+      "Overall_PSNR": 30.057456255318506,
+      "Overall_SSIM": 0.9020876309550401,
+      "Overall_LPIPS": 0.17127261648998193,
+      "Native_F1_pct": 50.68,
+      "Time_s": 1574.82,
+      "Gaussians_M": 22.82814,
+      "training_s": 1140.66,
+      "chrono_s": 434.16,
+      "UpdateROI_F1_pct": 55.51358648324056
+    },
+    "Residentialbuilding": {
+      "gaussian_count": 38249850,
+      "primary_exposures": {
+        "base": 19553,
+        "update": 10447
+      },
+      "max_sortie_frames": 168,
+      "tau_meters": 0.34480426095636085,
+      "B_PSNR": 28.015809836558415,
+      "U_PSNR": 25.28320581313072,
+      "Overall_PSNR": 27.064458806179882,
+      "Overall_SSIM": 0.8680680292624015,
+      "Overall_LPIPS": 0.2026687761147817,
+      "Native_F1_pct": 44.52,
+      "Time_s": 4601.72,
+      "Gaussians_M": 38.24985,
+      "training_s": 4119.4,
+      "chrono_s": 482.32,
+      "UpdateROI_F1_pct": 53.27858382670585
+    },
+    "campus": {
+      "gaussian_count": 22328703,
+      "primary_exposures": {
+        "base": 22124,
+        "update": 7876
+      },
+      "max_sortie_frames": 168,
+      "tau_meters": 0.3579454079475278,
+      "B_PSNR": 30.172619984759894,
+      "U_PSNR": 28.86882609205971,
+      "Overall_PSNR": 29.826299732011407,
+      "Overall_SSIM": 0.9017569618299603,
+      "Overall_LPIPS": 0.18624491780065,
+      "Native_F1_pct": 52.33,
+      "Time_s": 1609.22,
+      "Gaussians_M": 22.328703,
+      "training_s": 1198.14,
+      "chrono_s": 411.08,
+      "UpdateROI_F1_pct": 58.457739710154485
+    },
+    "park": {
+      "gaussian_count": 23742219,
+      "primary_exposures": {
+        "base": 22607,
+        "update": 7393
+      },
+      "max_sortie_frames": 168,
+      "tau_meters": 0.3473295192286462,
+      "B_PSNR": 27.757305199784657,
+      "U_PSNR": 26.646111934183775,
+      "Overall_PSNR": 27.48317822677299,
+      "Overall_SSIM": 0.8400514682484094,
+      "Overall_LPIPS": 0.3050472778370727,
+      "Native_F1_pct": 39.95,
+      "Time_s": 1848.38,
+      "Gaussians_M": 23.742219,
+      "training_s": 1168.35,
+      "chrono_s": 680.03,
+      "UpdateROI_F1_pct": 30.563409307929035
+    },
+    "forest": {
+      "gaussian_count": 35117646,
+      "primary_exposures": {
+        "base": 22202,
+        "update": 7798
+      },
+      "max_sortie_frames": 168,
+      "tau_meters": 0.34293082211116194,
+      "B_PSNR": 20.775972033364653,
+      "U_PSNR": 19.61670706936609,
+      "Overall_PSNR": 20.475219330440495,
+      "Overall_SSIM": 0.5714930962982043,
+      "Overall_LPIPS": 0.43980692861215126,
+      "Native_F1_pct": 32.49,
+      "Time_s": 2891.85,
+      "Gaussians_M": 35.117646,
+      "training_s": 2433.76,
+      "chrono_s": 458.09,
+      "UpdateROI_F1_pct": 35.14586193551696
+    }
+  },
+  "macro_mean": {
+    "B_PSNR": 27.520149705635514,
+    "U_PSNR": 26.0905276338108,
+    "Overall_PSNR": 27.12717939299914,
+    "Overall_SSIM": 0.8280925437434524,
+    "Overall_LPIPS": 0.2520244473908026,
+    "Native_F1_pct": 46.181666666666665,
+    "Time_s": 2430.596666666667,
+    "Gaussians_M": 28.063478833333335,
+    "training_s": 1892.5416666666667,
+    "chrono_s": 538.055,
+    "UpdateROI_F1_pct": 48.95803117087591
+  },
+  "notes": [
+    "Per-scene RGB averages cover the held-out images. Scenes have equal weight.",
+    "Native_F1_pct uses the full mesh in the original frame. UpdateROI_F1_pct uses registered crops.",
+    "Time_s covers the geometry update and appearance consolidation. It excludes preprocessing, rendering for evaluation and mesh scoring.",
+    "The archived MLP download uses a separate manifest. These results describe the closed-form experiments."
+  ]
+}

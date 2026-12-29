@@ -2,10 +2,14 @@
 
 [![GitHub Code](https://img.shields.io/badge/Code-GitHub-181717?logo=github)](https://github.com/dengyangyan0210/CrabCity-ContinualGS)
 [![Dataset](https://img.shields.io/badge/Dataset-CrabCity_6_Scenes-FFD21E?logo=huggingface)](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS)
-[![Checkpoints](https://img.shields.io/badge/Checkpoints-12_Pretrained_Models-007EC6?logo=huggingface)](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints)
+[![Checkpoints](https://img.shields.io/badge/Checkpoints-BASE_and_archived_MLP-007EC6?logo=huggingface)](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Official open-source PyTorch/CUDA implementation, **CrabCity** 6-scene UAV + Airborne LiDAR continual mapping benchmark, and pre-trained 3DGS checkpoints (`Initial 100k` & `Updated 30k`) for large-scale continual urban 3D Gaussian Splatting.
+**SortieGS** updates a pretrained aerial 3D Gaussian Splatting model from additional UAV flights. This repository contains the PyTorch/CUDA implementation and evaluation tools for the six-scene **CrabCity** benchmark.
+
+**Current method** · Closed-form plasticity and Chrono-Solar give **27.13 dB overall PSNR**, **46.18% full-scene mesh F1** and a mean update time of **2,431 s**.
+
+**Checkpoints** · Start from the shared `initial_100k` weights to [train the closed-form update](#train-the-closed-form-update). The downloadable `continual_30k` weights belong to the [archived 8-D MLP runs](docs/ARCHIVED_MLP.md). Closed-form updates are currently available by training locally. Access to the data and checkpoint repositories requires separate manual approval.
 
 <div align="center">
   <a href="https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS">
@@ -18,15 +22,43 @@ Official open-source PyTorch/CUDA implementation, **CrabCity** 6-scene UAV + Air
 
 ---
 
-## Paper release
+## How SortieGS updates a scene
 
-**8-D Bi-Dir NSP-Net + Chrono-Solar** achieves **46.22% mean full-scene Mesh F1** across the six CrabCity scenes. On Gymnasium, the released update has **26,541,693 Gaussians** and **57.18% full-scene Mesh F1**. The [benchmark manifest](configs/crabcity_benchmark_manifest.json) records the exact counts, view quotas, tolerances and results.
+1. **Depth-guided seeding.** Bilaterally calibrated depth and a Beer–Lambert occupancy deficit identify underrepresented surfaces. The training inputs include 300,000 seed Gaussians per scene.
+2. **Closed-form plasticity.** Projected radii and image gradients from BASE and UPDATE views determine historical stability $\Omega_{i,B}$ and refinement demand $S_{i,U}$. The [default gate](continual_gs/closed_loop/nsp_grow_hooks.py) evaluates $p_i=\sigma((S_{i,U}-0.95\Omega_{i,B})/0.20)$ directly. It scales geometry updates and the cloning and splitting scores. The first 450 batches collect statistics during densification. The remaining geometry updates use cached gates.
+3. **Chrono-Solar.** Five passes over the training views adjust shared color and time-dependent appearance with geometry and opacity fixed. Gymnasium uses uncapped sorties. Each other scene uses a 168-frame cap.
 
-1. **Depth-guided seeding** uses bilaterally modulated depth and a Beer–Lambert occupancy deficit to initialize 300,000 Gaussians. The dataset includes the training priors and seeds for this step.
-2. **Bi-Dir NSP-Net** maps eight per-Gaussian features to a plasticity gate using a shared 8 → 32 → 32 → 1 MLP with 1,393 parameters. Inputs encode historical opacity, UPDATE exposure share and support, 3D scale, footprint change, UPDATE gradient intensity and coherence, and the cross-session gradient ratio. The gate adjusts geometric Adam steps and densification scores. The stability weight is 0.95 and entropy temperature is 0.20.
-3. **Chrono-Solar** fixes geometry and consolidates the shared color and a two-scale appearance pyramid using five passes over training images. Held-out images are used for scoring only.
+The [benchmark manifest](configs/crabcity_benchmark_manifest.json) specifies training quotas, gate settings, scene splits, mesh tolerances and per-scene results. The [plasticity functions](continual_gs/plasticity/plasticity_net.py) define the statistics used by the analytic gate and the learned control.
 
-The geometry update uses 30,000 primary camera exposures in batches of four. Gymnasium uses 23,119 BASE and 6,881 UPDATE exposures, followed by 9,390 appearance exposures. Each updated model includes `continual_30k/plasticity_net.pt` with the learned gate, configuration and diagnostics after 450 online steps. Its first linear layer has shape `[32, 8]`. Rendering uses the final Gaussian tensors and appearance pyramid.
+## Six-scene comparison
+
+| Method | B PSNR ↑ | U PSNR ↑ | Overall PSNR ↑ | SSIM ↑ | LPIPS ↓ | Full mesh F1 (%) ↑ | Time (s) ↓ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| BASE (100k) | 26.56 | 18.25 | 24.40 | 0.754 | 0.310 | 43.52 | — |
+| Joint retraining (100k) | 26.48 | 26.53 | 26.48 | 0.827 | 0.264 | 46.37 | 19793 |
+| SkyAnchor (30k) | 24.36 | 23.50 | 24.11 | 0.755 | 0.304 | 3.37 | 11939 |
+| CL-Splats (30k) | 25.67 | 17.12 | 23.45 | 0.738 | 0.321 | 42.99 | 2695 |
+| On-the-Fly GS (30k) | 25.95 | 25.18 | 25.73 | 0.820 | 0.283 | 3.97 | 22876 |
+| Baseline (30k) | 26.75 | 24.85 | 26.22 | 0.816 | 0.264 | 44.34 | 3717 |
+| SortieGS (ours, 30k) | 27.52 | 26.09 | 27.13 | 0.828 | 0.252 | 46.18 | 2431 |
+
+B and U denote held-out BASE and UPDATE views. Overall PSNR (dB), SSIM and LPIPS average all held-out images within each scene. Each scene has equal weight. The 30k budget counts primary camera exposures. SortieGS uses batches of four, followed by five Chrono-Solar passes.
+
+Compared with the incremental baseline, SortieGS gained 0.90 dB overall and 1.84 percentage points in full-scene mesh F1. Recorded mean update time was 34.6% lower. Differences use the means before rounding. Each configuration ran once per scene. Timings include appearance consolidation where applicable and exclude data preparation, evaluation and mesh extraction. Hardware and execution paths can affect these measurements.
+
+### Closed-form results by scene
+
+The [per-scene scores](configs/closed_form_results.json) include the two mesh protocols and separate timings for geometry and appearance. The table reports full-scene F1 in the original coordinate frame.
+
+| Scene | B PSNR | U PSNR | Overall PSNR | SSIM | LPIPS | Full mesh F1 (%) | #GS (M) | Time (s) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Gymnasium | 28.26 | 26.49 | 27.86 | 0.885 | 0.207 | 57.12 | 26.11 | 2058 |
+| OfficeBuilding | 30.13 | 29.64 | 30.06 | 0.902 | 0.171 | 50.68 | 22.83 | 1575 |
+| Residentialbuilding | 28.02 | 25.28 | 27.06 | 0.868 | 0.203 | 44.52 | 38.25 | 4602 |
+| campus | 30.17 | 28.87 | 29.83 | 0.902 | 0.186 | 52.33 | 22.33 | 1609 |
+| park | 27.76 | 26.65 | 27.48 | 0.840 | 0.305 | 39.95 | 23.74 | 1848 |
+| forest | 20.78 | 19.62 | 20.48 | 0.571 | 0.440 | 32.49 | 35.12 | 2892 |
+| Mean | 27.52 | 26.09 | 27.13 | 0.828 | 0.252 | 46.18 | 28.06 | 2431 |
 
 ## CrabCity
 
@@ -42,26 +74,7 @@ Both the [dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-Continua
 | **Forest** (`forest`) | 1,250 / 157 | 439 / 55 | 20.6 / 79.4 | 0.809 / 0.451 / 0.227 | 0.3429 | 1.77 GiB | 1.09 GiB (`48.7M` pts) | [HF Dataset](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/tree/main/forest) |
 | **Total (6 Scenes)** | **6,463 / 810** | **2,133 / 268** | — | **6.635 / 3.837 / 0.760** | — | **12.61 GiB** | **4.69 GiB (`209.8M` pts)** | **[Hugging Face Hub](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS)** |
 
-## Checkpoints and results
-
-PSNR is in dB. Overall RGB scores average held-out views. Each scene contributes equally to the mean full-scene F1. Sizes include the Chrono-Solar pyramid for updated models.
-
-| Scene | Checkpoint Stage | #GS (M) | B PSNR↑ | U PSNR↑ | `U_Shared / U_Pure`↑ | Overall PSNR / SSIM / LPIPS | Full Mesh F1↑ `[T=I]` | Update-ROI F1↑ | LiDAR `U` MAE↓ (m) | Size (GiB) | Checkpoint Link |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Gymnasium** | `Initial (100k)` | 25.86 | 27.00 | 19.35 | 20.59 / 17.91 | 25.24 / 0.823 / 0.259 | 53.78% | 52.51% | 3.209 | 10.00 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/Gymnasium/initial_100k) |
-| **Gymnasium** | **8-D + Chrono-Solar** | **26.54** | **28.24** | **26.49** | 27.34 / 25.89 | **27.84 / 0.885 / 0.207** | **57.18%** | 60.93% | 2.326 | 14.12 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/Gymnasium/continual_30k) |
-| **OfficeBuilding** | `Initial (100k)` | 21.17 | 29.26 | 22.10 | 23.85 / 19.37 | 28.14 / 0.861 / 0.214 | 49.73% | 53.23% | 1.817 | 4.65 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/OfficeBuilding/initial_100k) |
-| **OfficeBuilding** | **8-D + Chrono-Solar** | **23.52** | **30.14** | **29.64** | 30.56 / 28.78 | **30.06 / 0.902 / 0.170** | **50.79%** | 55.54% | 1.377 | 9.54 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/OfficeBuilding/continual_30k) |
-| **Residential** | `Initial (100k)` | 33.76 | 27.24 | 15.60 | 19.79 / 15.37 | 23.19 / 0.729 / 0.298 | 40.48% | 45.87% | 4.701 | 10.33 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/Residentialbuilding/initial_100k) |
-| **Residentialbuilding** | **8-D + Chrono-Solar** | **38.82** | **28.01** | **25.27** | 27.29 / 25.60 | **27.06 / 0.868 / 0.203** | **44.52%** | 53.28% | 1.805 | 14.18 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/Residentialbuilding/continual_30k) |
-| **Campus** | `Initial (100k)` | 16.23 | 29.12 | 20.64 | 21.67 / 19.39 | 26.87 / 0.831 / 0.251 | 50.16% | 51.42% | 1.608 | 3.57 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/campus/initial_100k) |
-| **campus** | **8-D + Chrono-Solar** | **22.66** | **30.17** | **28.88** | 29.35 / 28.37 | **29.83 / 0.902 / 0.186** | **52.36%** | 58.27% | 1.244 | 9.28 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/campus/continual_30k) |
-| **Wetland Park** | `Initial (100k)` | 17.68 | 26.71 | 19.58 | 20.17 / 18.30 | 24.95 / 0.775 / 0.358 | 40.11% | 31.38% | 3.274 | 3.89 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/park/initial_100k) |
-| **park** | **8-D + Chrono-Solar** | **24.00** | **27.75** | **26.64** | 26.75 / 25.54 | **27.48 / 0.840 / 0.306** | **40.00%** | 30.81% | 1.771 | 11.19 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/park/continual_30k) |
-| **Forest** | `Initial (100k)` | 34.91 | 20.02 | 12.24 | 16.50 / 10.27 | 18.00 / 0.506 / 0.480 | 26.85% | 28.14% | 14.307 | 7.67 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/forest/initial_100k) |
-| **forest** | **8-D + Chrono-Solar** | **36.17** | **20.78** | **19.62** | 20.73 / 19.31 | **20.48 / 0.571 / 0.440** | **32.46%** | 35.07% | 2.260 | 12.39 | [Download](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints/tree/main/forest/continual_30k) |
-
-**Full-scene F1** uses the native metric frame (T = I), mesh vertices and V + F area-weighted samples. **Update-ROI F1** follows the separate CityGaussianV2 mesh protocol with V + F evenly spaced surface samples and three-stage similarity ICP inside the crop. Both use seed 20260819, voxel size τ/2 and a strict distance threshold of τ. The manifest gives unrounded per-scene tolerances in metres. The two columns use different registration and sampling procedures.
+**Full-scene F1** uses the native metric frame (T = I), mesh vertices and V + F area-weighted samples. **Update-ROI F1** follows the separate CityGaussianV2 mesh protocol with V + F evenly spaced surface samples and three-stage similarity ICP inside the crop. Both use seed 20260819, voxel size τ/2 and a strict distance threshold of τ. The benchmark manifest gives unrounded per-scene tolerances in metres. The two columns use different registration and sampling procedures.
 
 ## Installation
 
@@ -80,22 +93,31 @@ python -m unittest discover -s tests
 
 ## Run Gymnasium
 
-After approval, download a scene and unpack its images. The integrity check compares SHA-256 digests, so a stale checkpoint with the same filename will fail.
+After approval, download the training inputs and the shared BASE checkpoint. The commands below use the current closed-form method.
 
 ```bash
 hf auth login
 export CRABCITY_ROOT=./data/CrabCity
 export CHECKPOINT_ROOT=./checkpoints
 hf download yangyan0210/CrabCity-ContinualGS --repo-type dataset --include 'Gymnasium/*' --local-dir "$CRABCITY_ROOT"
-hf download yangyan0210/CrabCity-ContinualGS-Checkpoints --include 'Gymnasium/*' --local-dir "$CHECKPOINT_ROOT"
+hf download yangyan0210/CrabCity-ContinualGS-Checkpoints --include 'Gymnasium/initial_100k/*' --local-dir "$CHECKPOINT_ROOT"
 tar -xf "$CRABCITY_ROOT/Gymnasium/dataset/Gymnasium_images_4.tar" -C "$CRABCITY_ROOT/Gymnasium/dataset"
-python scripts/package_and_verify_release.py --mode verify --scenes Gymnasium
 ```
 
-### Evaluate the released update
+### Train the closed-form update
 
 ```bash
-RUN="$CHECKPOINT_ROOT/Gymnasium/continual_30k"
+RUN=./outputs/Gymnasium/analytic_30k
+python scripts/train_continual_update.py --scene Gymnasium \
+  --initial-checkpoint "$CHECKPOINT_ROOT/Gymnasium/initial_100k/iteration_99997" \
+  --gate analytic --output-dir "$RUN" --gpu 0
+```
+
+Use a new output directory for each run. Add `--dry-run` to inspect the schedule without loading tensors. The default `--gate analytic` has zero learned gate parameters and zero gate training steps. See `geometry_stats.json` for the executed mode and diagnostics. Only `--gate mlp` produces `plasticity_net.pt`. The `--gate none` control uses unscaled geometry updates and densification scores with the same replay schedule.
+
+### Evaluate a trained update
+
+```bash
 python scripts/evaluate_suite.py --scene Gymnasium \
   --checkpoint "$RUN/saved_tensors_pre_mutation/iteration_29997" \
   --chrono-pyramid "$RUN/chrono_solar_pyramid.pt" \
@@ -111,15 +133,15 @@ python scripts/evaluate_suite.py --scene Gymnasium --metrics mesh \
 
 Per-view LiDAR depth maps are excluded from the public dataset. To reproduce depth MAE with those references, supply `--metrics depth --depth-root PATH`, where PATH contains `<image_stem>_depth.npy` in metres for each held-out image. The downsampled mesh reference cannot recover that metric.
 
-### Train the update
+## Run all six scenes
+
+Download the data for all six scenes and the six `initial_100k` checkpoints. Extract each image archive as above. The script trains and evaluates one scene at a time.
 
 ```bash
-python scripts/train_continual_update.py --scene Gymnasium \
-  --initial-checkpoint "$CHECKPOINT_ROOT/Gymnasium/initial_100k/iteration_99997" \
-  --output-dir ./outputs/Gymnasium/continual_30k --gpu 0
+GATE=analytic OUTPUT_ROOT=./outputs/analytic GPU=0 bash scripts/run_all_6scenes.sh
 ```
 
-Use a new output directory. Add `--dry-run` to print the exact schedule without loading tensors. The default run writes `saved_tensors_pre_mutation/iteration_29997`, `chrono_solar_pyramid.pt` and `chrono_mm_stats.json`. Set `RUN=./outputs/Gymnasium/continual_30k` to evaluate that output. For all six scenes, download both repositories without the include filter, unpack each scene's archive, then run `bash scripts/run_all_6scenes.sh`.
+To run a control, select `GATE=mlp` or `GATE=none` and use a different `OUTPUT_ROOT`. The [data guide](docs/DATASET_AND_CHECKPOINTS.md) covers file layout and verification of the old checkpoint archive.
 
 ## Acknowledgements and license
 

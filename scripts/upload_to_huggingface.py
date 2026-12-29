@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a verified CrabCity release to the manually gated Hugging Face repositories."""
+"""Publish the archived MLP release and shared inputs to the manually gated repositories."""
 from __future__ import annotations
 
 import argparse
@@ -103,7 +103,9 @@ def install_resilient_hf_http_and_parallel_s3(max_part_workers: int = 6) -> None
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from release_files import CHECKPOINTS, scene_inputs, sha256_file, LOCAL_CKPT_SLUGS, SCENES, CONFIG
+from release_files import (
+    ARCHIVE_MANIFEST, CHECKPOINTS, CONFIG, LOCAL_CKPT_SLUGS, SCENES, scene_inputs, sha256_file,
+)
 
 
 def auto_configure_proxy(proxy_arg: str | None, direct_s3: bool = True) -> str | None:
@@ -282,7 +284,7 @@ def release_metadata(kind):
     from huggingface_hub import CommitOperationAdd
     hashes = "checkpoint_sha256.json" if kind == "model" else "training_inputs_sha256.json"
     return [CommitOperationAdd("README.md", release_card(kind)),
-            CommitOperationAdd("crabcity_benchmark_manifest.json", CONFIG / "crabcity_benchmark_manifest.json"),
+            CommitOperationAdd("crabcity_benchmark_manifest.json", ARCHIVE_MANIFEST),
             CommitOperationAdd(hashes, CONFIG / hashes)]
 
 

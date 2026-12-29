@@ -1,11 +1,12 @@
-"""File identities shared by the Hub publisher and the local download verifier."""
+"""Shared inputs and archived 8-D MLP weights hosted on the Hub."""
 import hashlib
 import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "configs"
-BENCHMARK = json.loads((CONFIG / "crabcity_benchmark_manifest.json").read_text())
+ARCHIVE_MANIFEST = CONFIG / "archived_mlp_manifest.json"
+BENCHMARK = json.loads(ARCHIVE_MANIFEST.read_text())
 CHECKPOINTS = json.loads((CONFIG / "checkpoint_sha256.json").read_text())
 INPUT_INDEX = json.loads((CONFIG / "training_inputs_sha256.json").read_text())
 SCENES = [s["name"] for s in BENCHMARK["scenes"]]

@@ -12,15 +12,11 @@
   "default_method_config": {
     "stage1_depth_modulation": "4D Manifold Bilateral Scale Modulation [Gx=44, Gy=33, Gd=16, Gl=8]",
     "stage2_deficit_seeding": "Exact Beer-Lambert Volumetric Occupancy Deficit (D_occ, 300k seeds)",
-    "stage3_plasticity_gate": "8-D Bi-Dir NSP-Net (8→32→32→1, 1,393 parameters)",
+    "stage3_plasticity_gate": "Closed-form plasticity gate",
     "stage3_stitching": "Cross-Session Co-Visibility Multi-View LNCC Stitching",
     "stage4_appearance": "Chrono-Solar Dual-Scale (2.5m Coarse + 0.35m Fine) Solid Surface-Voxel Jensen MM + Closed-Form f_0 Purification (5 passes)",
     "primary_exposure_budget": 30000,
     "stage3_gate_config": {
-      "in_dim": 8,
-      "hidden_dim": 32,
-      "lr": 0.003,
-      "weight_decay": 0.0001,
       "lambda_stab": 0.95,
       "tau_ent": 0.2,
       "gamma_geo_min": 0.25,
@@ -29,14 +25,16 @@
       "eta_topo_max": 1.0,
       "unconsolidated_prior": 0.75,
       "ema_alpha": 0.25,
-      "train_sample_size": 65536,
       "grad_threshold": 0.0002,
       "protect_consolidated_split": false,
       "protect_consolidated_prune": false
     },
     "base_replay": "Use the per-scene integer quotas in primary_exposures with co-visibility replay",
     "chrono_mm_passes": 5,
-    "gate_train_steps": 450
+    "gate_train_steps": 0,
+    "gate_mode": "analytic",
+    "gate_params": 0,
+    "gate_active_steps": 450
   },
   "scenes": [
     {
@@ -68,8 +66,7 @@
       "archive_names": {
         "images_tar": "Gymnasium_images_4.tar",
         "lidar_gt_ply": "Gymnasium_lidar_gt_035m_sfm.ply",
-        "initial_100k_ckpt": "Gymnasium_initial_100k",
-        "continual_30k_ckpt": "Gymnasium_continual_30k"
+        "initial_100k_ckpt": "Gymnasium_initial_100k"
       },
       "initial_100k_metrics": {
         "gaussians_M": 25.86,
@@ -85,29 +82,30 @@
         "U_MAE_m": 3.209
       },
       "continual_30k_metrics": {
-        "variant": "Depth-guided seeding + 8-D Bi-Dir NSP-Net + Chrono-Solar",
-        "gaussians_M": 26.54,
-        "ckpt_tensors_gib": 5.83,
-        "chrono_pyramid_gib": 8.29,
-        "B_PSNR": 28.24,
+        "variant": "Depth-guided seeding + closed-form plasticity + Chrono-Solar",
+        "gaussians_M": 26.11,
+        "ckpt_tensors_gib": 5.74,
+        "chrono_pyramid_gib": 8.25,
+        "B_PSNR": 28.26,
         "U_PSNR": 26.49,
-        "U_Shared_PSNR": 27.34,
+        "U_Shared_PSNR": 27.33,
         "U_Pure_PSNR": 25.89,
-        "Overall_PSNR": 27.84,
+        "Overall_PSNR": 27.86,
         "Overall_SSIM": 0.885,
         "Overall_LPIPS": 0.207,
-        "Full_Mesh_F1_pct": 57.18,
-        "UpdateROI_Mesh_F1_pct": 60.93,
-        "B_MAE_m": 1.652,
-        "U_MAE_m": 2.326,
-        "gaussian_count": 26541693,
-        "time_s": 1604.0
+        "Full_Mesh_F1_pct": 57.12,
+        "UpdateROI_Mesh_F1_pct": 60.79,
+        "B_MAE_m": 1.651,
+        "U_MAE_m": 2.343,
+        "gaussian_count": 26114315,
+        "time_s": 2057.59
       },
       "lidar_gt_ply_points": 30907073,
       "primary_exposures": {
         "base": 23119,
         "update": 6881
-      }
+      },
+      "max_sortie_frames": 0
     },
     {
       "name": "OfficeBuilding",
@@ -138,8 +136,7 @@
       "archive_names": {
         "images_tar": "OfficeBuilding_images_4.tar",
         "lidar_gt_ply": "OfficeBuilding_lidar_gt_035m_sfm.ply",
-        "initial_100k_ckpt": "OfficeBuilding_initial_100k",
-        "continual_30k_ckpt": "OfficeBuilding_continual_30k"
+        "initial_100k_ckpt": "OfficeBuilding_initial_100k"
       },
       "initial_100k_metrics": {
         "gaussians_M": 21.17,
@@ -155,29 +152,30 @@
         "U_MAE_m": 1.817
       },
       "continual_30k_metrics": {
-        "variant": "Depth-guided seeding + 8-D Bi-Dir NSP-Net + Chrono-Solar",
-        "gaussians_M": 23.52,
-        "ckpt_tensors_gib": 5.17,
-        "chrono_pyramid_gib": 4.37,
-        "B_PSNR": 30.14,
+        "variant": "Depth-guided seeding + closed-form plasticity + Chrono-Solar",
+        "gaussians_M": 22.83,
+        "ckpt_tensors_gib": 5.02,
+        "chrono_pyramid_gib": 4.34,
+        "B_PSNR": 30.13,
         "U_PSNR": 29.64,
-        "U_Shared_PSNR": 30.56,
-        "U_Pure_PSNR": 28.78,
+        "U_Shared_PSNR": 30.54,
+        "U_Pure_PSNR": 28.79,
         "Overall_PSNR": 30.06,
         "Overall_SSIM": 0.902,
-        "Overall_LPIPS": 0.17,
-        "Full_Mesh_F1_pct": 50.79,
-        "UpdateROI_Mesh_F1_pct": 55.54,
-        "B_MAE_m": 1.278,
-        "U_MAE_m": 1.377,
-        "gaussian_count": 23515772,
-        "time_s": 1571.9
+        "Overall_LPIPS": 0.171,
+        "Full_Mesh_F1_pct": 50.68,
+        "UpdateROI_Mesh_F1_pct": 55.51,
+        "B_MAE_m": 1.282,
+        "U_MAE_m": 1.378,
+        "gaussian_count": 22828140,
+        "time_s": 1574.82
       },
       "lidar_gt_ply_points": 30176195,
       "primary_exposures": {
         "base": 25302,
         "update": 4698
-      }
+      },
+      "max_sortie_frames": 168
     },
     {
       "name": "Residentialbuilding",
@@ -208,8 +206,7 @@
       "archive_names": {
         "images_tar": "Residentialbuilding_images_4.tar",
         "lidar_gt_ply": "Residentialbuilding_lidar_gt_035m_sfm.ply",
-        "initial_100k_ckpt": "Residentialbuilding_initial_100k",
-        "continual_30k_ckpt": "Residentialbuilding_continual_30k"
+        "initial_100k_ckpt": "Residentialbuilding_initial_100k"
       },
       "initial_100k_metrics": {
         "gaussians_M": 33.76,
@@ -225,29 +222,30 @@
         "U_MAE_m": 4.701
       },
       "continual_30k_metrics": {
-        "variant": "Depth-guided seeding + 8-D Bi-Dir NSP-Net + Chrono-Solar",
-        "gaussians_M": 38.82,
-        "ckpt_tensors_gib": 8.53,
-        "chrono_pyramid_gib": 5.65,
-        "B_PSNR": 28.01,
-        "U_PSNR": 25.27,
+        "variant": "Depth-guided seeding + closed-form plasticity + Chrono-Solar",
+        "gaussians_M": 38.25,
+        "ckpt_tensors_gib": 8.41,
+        "chrono_pyramid_gib": 5.64,
+        "B_PSNR": 28.02,
+        "U_PSNR": 25.28,
         "U_Shared_PSNR": 27.29,
-        "U_Pure_PSNR": 25.6,
+        "U_Pure_PSNR": 25.62,
         "Overall_PSNR": 27.06,
         "Overall_SSIM": 0.868,
         "Overall_LPIPS": 0.203,
         "Full_Mesh_F1_pct": 44.52,
         "UpdateROI_Mesh_F1_pct": 53.28,
-        "B_MAE_m": 1.598,
-        "U_MAE_m": 1.805,
-        "gaussian_count": 38818783,
-        "time_s": 4619.7
+        "B_MAE_m": 1.6,
+        "U_MAE_m": 1.816,
+        "gaussian_count": 38249850,
+        "time_s": 4601.72
       },
       "lidar_gt_ply_points": 46758031,
       "primary_exposures": {
         "base": 19553,
         "update": 10447
-      }
+      },
+      "max_sortie_frames": 168
     },
     {
       "name": "campus",
@@ -278,8 +276,7 @@
       "archive_names": {
         "images_tar": "campus_images_4.tar",
         "lidar_gt_ply": "campus_lidar_gt_035m_sfm.ply",
-        "initial_100k_ckpt": "campus_initial_100k",
-        "continual_30k_ckpt": "campus_continual_30k"
+        "initial_100k_ckpt": "campus_initial_100k"
       },
       "initial_100k_metrics": {
         "gaussians_M": 16.23,
@@ -295,29 +292,30 @@
         "U_MAE_m": 1.608
       },
       "continual_30k_metrics": {
-        "variant": "Depth-guided seeding + 8-D Bi-Dir NSP-Net + Chrono-Solar",
-        "gaussians_M": 22.66,
-        "ckpt_tensors_gib": 4.98,
-        "chrono_pyramid_gib": 4.3,
+        "variant": "Depth-guided seeding + closed-form plasticity + Chrono-Solar",
+        "gaussians_M": 22.33,
+        "ckpt_tensors_gib": 4.91,
+        "chrono_pyramid_gib": 4.29,
         "B_PSNR": 30.17,
-        "U_PSNR": 28.88,
+        "U_PSNR": 28.87,
         "U_Shared_PSNR": 29.35,
-        "U_Pure_PSNR": 28.37,
+        "U_Pure_PSNR": 28.38,
         "Overall_PSNR": 29.83,
         "Overall_SSIM": 0.902,
         "Overall_LPIPS": 0.186,
-        "Full_Mesh_F1_pct": 52.36,
-        "UpdateROI_Mesh_F1_pct": 58.27,
-        "B_MAE_m": 1.102,
-        "U_MAE_m": 1.244,
-        "gaussian_count": 22656676,
-        "time_s": 1599.5
+        "Full_Mesh_F1_pct": 52.33,
+        "UpdateROI_Mesh_F1_pct": 58.46,
+        "B_MAE_m": 1.112,
+        "U_MAE_m": 1.24,
+        "gaussian_count": 22328703,
+        "time_s": 1609.22
       },
       "lidar_gt_ply_points": 17401504,
       "primary_exposures": {
         "base": 22124,
         "update": 7876
-      }
+      },
+      "max_sortie_frames": 168
     },
     {
       "name": "park",
@@ -348,8 +346,7 @@
       "archive_names": {
         "images_tar": "park_images_4.tar",
         "lidar_gt_ply": "park_lidar_gt_035m_sfm.ply",
-        "initial_100k_ckpt": "park_initial_100k",
-        "continual_30k_ckpt": "park_continual_30k"
+        "initial_100k_ckpt": "park_initial_100k"
       },
       "initial_100k_metrics": {
         "gaussians_M": 17.68,
@@ -365,29 +362,30 @@
         "U_MAE_m": 3.274
       },
       "continual_30k_metrics": {
-        "variant": "Depth-guided seeding + 8-D Bi-Dir NSP-Net + Chrono-Solar",
-        "gaussians_M": 24.0,
-        "ckpt_tensors_gib": 5.27,
-        "chrono_pyramid_gib": 5.92,
-        "B_PSNR": 27.75,
-        "U_PSNR": 26.64,
-        "U_Shared_PSNR": 26.75,
-        "U_Pure_PSNR": 25.54,
+        "variant": "Depth-guided seeding + closed-form plasticity + Chrono-Solar",
+        "gaussians_M": 23.74,
+        "ckpt_tensors_gib": 5.22,
+        "chrono_pyramid_gib": 5.9,
+        "B_PSNR": 27.76,
+        "U_PSNR": 26.65,
+        "U_Shared_PSNR": 26.76,
+        "U_Pure_PSNR": 25.56,
         "Overall_PSNR": 27.48,
         "Overall_SSIM": 0.84,
-        "Overall_LPIPS": 0.306,
-        "Full_Mesh_F1_pct": 40.0,
-        "UpdateROI_Mesh_F1_pct": 30.81,
-        "B_MAE_m": 1.781,
-        "U_MAE_m": 1.771,
-        "gaussian_count": 23996768,
-        "time_s": 1822.2
+        "Overall_LPIPS": 0.305,
+        "Full_Mesh_F1_pct": 39.95,
+        "UpdateROI_Mesh_F1_pct": 30.56,
+        "B_MAE_m": 1.868,
+        "U_MAE_m": 1.778,
+        "gaussian_count": 23742219,
+        "time_s": 1848.38
       },
       "lidar_gt_ply_points": 35802973,
       "primary_exposures": {
         "base": 22607,
         "update": 7393
-      }
+      },
+      "max_sortie_frames": 168
     },
     {
       "name": "forest",
@@ -418,8 +416,7 @@
       "archive_names": {
         "images_tar": "forest_images_4.tar",
         "lidar_gt_ply": "forest_lidar_gt_035m_sfm.ply",
-        "initial_100k_ckpt": "forest_initial_100k",
-        "continual_30k_ckpt": "forest_continual_30k"
+        "initial_100k_ckpt": "forest_initial_100k"
       },
       "initial_100k_metrics": {
         "gaussians_M": 34.91,
@@ -435,33 +432,34 @@
         "U_MAE_m": 14.307
       },
       "continual_30k_metrics": {
-        "variant": "Depth-guided seeding + 8-D Bi-Dir NSP-Net + Chrono-Solar",
-        "gaussians_M": 36.17,
-        "ckpt_tensors_gib": 7.95,
-        "chrono_pyramid_gib": 4.44,
+        "variant": "Depth-guided seeding + closed-form plasticity + Chrono-Solar",
+        "gaussians_M": 35.12,
+        "ckpt_tensors_gib": 7.72,
+        "chrono_pyramid_gib": 4.41,
         "B_PSNR": 20.78,
         "U_PSNR": 19.62,
-        "U_Shared_PSNR": 20.73,
+        "U_Shared_PSNR": 20.72,
         "U_Pure_PSNR": 19.31,
         "Overall_PSNR": 20.48,
         "Overall_SSIM": 0.571,
         "Overall_LPIPS": 0.44,
-        "Full_Mesh_F1_pct": 32.46,
-        "UpdateROI_Mesh_F1_pct": 35.07,
-        "B_MAE_m": 1.592,
-        "U_MAE_m": 2.26,
-        "gaussian_count": 36169432,
-        "time_s": 2910.9
+        "Full_Mesh_F1_pct": 32.49,
+        "UpdateROI_Mesh_F1_pct": 35.15,
+        "B_MAE_m": 1.59,
+        "U_MAE_m": 2.231,
+        "gaussian_count": 35117646,
+        "time_s": 2891.85
       },
       "lidar_gt_ply_points": 48720938,
       "primary_exposures": {
         "base": 22202,
         "update": 7798
-      }
+      },
+      "max_sortie_frames": 168
     }
   ],
   "lidar_gt_policy": "Pre-aligned SfM-frame (T = I) 0.35m voxel-downsampled LiDAR surface point cloud (.ply only, x/y/z geometry without raw .las waveforms, intensities, or GPS timestamps).",
-  "mean_full_mesh_f1_pct": 46.22,
+  "mean_full_mesh_f1_pct": 46.18,
   "mesh_evaluation": {
     "full": "Native T=I, vertices and V+F area-weighted surface samples",
     "update_roi": "V+F even surface samples and three-stage similarity ICP inside the update crop",
@@ -469,5 +467,11 @@
     "voxel_size": "tau/2",
     "distance_test": "strictly less than tau"
   },
-  "release": "Bi-Dir NSP-Net 8-D + Chrono-Solar"
+  "release": "SortieGS with closed-form plasticity and Chrono-Solar",
+  "results_file": "closed_form_results.json",
+  "checkpoint_archive": {
+    "manifest": "archived_mlp_manifest.json",
+    "initial_100k": "Shared BASE models used by the closed-form and learned variants",
+    "continual_30k": "Archived 8-D MLP updates only. Train the analytic variant locally to reproduce the current benchmark."
+  }
 }

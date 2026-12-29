@@ -1,4 +1,4 @@
-"""Regression tests for the public 8-D configuration and CLI contracts."""
+"""Regression tests for the current benchmark, training CLI and archived weights."""
 import contextlib
 import inspect
 import io
@@ -17,6 +17,7 @@ from continual_gs.plasticity.plasticity_net import (
     NSPConfig, PlasticityNet, build_nsp_features, compute_nsp_variational_loss,
 )
 from scripts import train_continual_update as train
+from scripts import release_files
 from scripts import evaluate_suite as evaluate
 
 
@@ -39,21 +40,86 @@ class PaperRelease(unittest.TestCase):
         scenes = train.SCENES
         self.assertEqual(len(scenes), 6)
         scores = [s["continual_30k_metrics"]["Full_Mesh_F1_pct"] for s in scenes.values()]
-        self.assertEqual(round(sum(scores)/len(scores), 2), 46.22)
+        self.assertEqual(round(sum(scores)/len(scores), 2), 46.18)
         gym = scenes["Gymnasium"]["continual_30k_metrics"]
-        self.assertEqual((gym["gaussian_count"], gym["Full_Mesh_F1_pct"]), (26541693, 57.18))
+        self.assertEqual((gym["gaussian_count"], gym["Full_Mesh_F1_pct"]), (26114315, 57.12))
         for key, scene in scenes.items():
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 train.main(["--scene", key, "--initial-checkpoint", "init", "--output-dir", "out", "--dry-run"])
             run = json.loads(buf.getvalue())
             q = run["quota"]
-            self.assertEqual(run["config"]["in_dim"], 8)
+            self.assertEqual(run["gate"], "analytic")
+            self.assertNotIn("in_dim", run["config"])
+            self.assertEqual(run["config"]["lambda_stab"], .95)
+            self.assertEqual(run["config"]["tau_ent"], .2)
+            self.assertEqual(run["max_sortie_frames"], 0 if key=="Gymnasium" else 168)
             self.assertEqual(q["phase1_iters"], 30000)
             self.assertEqual(q["phase1_base"], scene["primary_exposures"]["base"])
             self.assertEqual(q["phase1_base"] + q["phase1_update"], 30000)
             self.assertEqual(q["phase2_base"], 5 * scene["splits"]["base_train"])
             self.assertEqual(q["phase2_update"], 5 * scene["splits"]["update_train"])
+
+    def test_archived_checkpoints_are_separate(self):
+        archive = release_files.BENCHMARK
+        self.assertEqual(archive["mean_full_mesh_f1_pct"], 46.22)
+        gym = next(s for s in archive["scenes"] if s["name"] == "Gymnasium")
+        self.assertEqual(gym["continual_30k_metrics"]["gaussian_count"], 26541693)
+        self.assertEqual(gym["continual_30k_metrics"]["Full_Mesh_F1_pct"], 57.18)
+        self.assertEqual(release_files.ARCHIVE_MANIFEST.name, train.MANIFEST["checkpoint_archive"]["manifest"])
+        for scene in archive["scenes"]:
+            current = train.SCENES[scene["name"]]
+            for key in ("initial_100k_metrics", "primary_exposures", "splits", "tau_meters"):
+                self.assertEqual(current[key], scene[key])
+            self.assertNotIn("continual_30k_ckpt", current["archive_names"])
+            self.assertIn(scene["name"] + "/continual_30k/plasticity_net.pt", release_files.CHECKPOINTS)
+
+    def test_control_modes_do_not_change_default(self):
+        for mode in ("mlp", "none", "analytic"):
+            with self.subTest(mode=mode):
+                buf = io.StringIO()
+                args = ["--initial-checkpoint", "init", "--output-dir", "out", "--dry-run"]
+                with contextlib.redirect_stdout(buf):
+                    train.main(args if mode == "analytic" else args + ["--gate", mode])
+                run = json.loads(buf.getvalue())
+                self.assertEqual(run["gate"], mode)
+                config = run["config"]
+                self.assertEqual("in_dim" in config, mode == "mlp")
+                self.assertEqual(config["gamma_pos_max"], 1 if mode == "none" else 3.5)
+                if mode == "mlp":
+                    self.assertEqual(config["in_dim"], 8)
+                    self.assertEqual(config, release_files.BENCHMARK["default_method_config"]["stage3_gate_config"])
+
+    def test_closed_form_results_match_training_defaults(self):
+        ref = json.loads((train.ROOT / "configs/closed_form_results.json").read_text())
+        self.assertEqual(set(ref["scenes"]), set(train.SCENES))
+        self.assertEqual((ref["gate"], ref["gate_params"], ref["gate_train_steps"]), ("analytic", 0, 0))
+        for scene, scores in ref["scenes"].items():
+            with self.subTest(scene=scene):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    train.main(["--scene", scene, "--initial-checkpoint", "init", "--output-dir", "out", "--dry-run"])
+                run = json.loads(buf.getvalue())
+                self.assertEqual(run["gate"], ref["gate"])
+                self.assertEqual(run["config"], ref["gate_config"])
+                self.assertEqual(run["max_sortie_frames"], scores["max_sortie_frames"])
+                self.assertEqual(run["quota"]["phase2_mm_passes"], ref["chrono_passes"])
+                for subset in ("base", "update"):
+                    self.assertEqual(run["quota"]["phase1_" + subset], scores["primary_exposures"][subset])
+                current = train.SCENES[scene]["continual_30k_metrics"]
+                self.assertEqual(current["gaussian_count"], scores["gaussian_count"])
+                self.assertEqual(current["Full_Mesh_F1_pct"], scores["Native_F1_pct"])
+                self.assertEqual(current["time_s"], scores["Time_s"])
+                for key in ("B_PSNR", "U_PSNR", "Overall_PSNR", "Overall_SSIM", "Overall_LPIPS"):
+                    self.assertEqual(current[key], round(scores[key], 2 if key.endswith("PSNR") else 3))
+                self.assertEqual(scores["Gaussians_M"], scores["gaussian_count"] / 1e6)
+                self.assertAlmostEqual(scores["Time_s"], scores["training_s"] + scores["chrono_s"])
+        for k, value in ref["macro_mean"].items():
+            self.assertAlmostEqual(value, sum(s[k] for s in ref["scenes"].values()) / len(ref["scenes"]))
+        mean = ref["macro_mean"]
+        self.assertEqual(round(mean["Native_F1_pct"], 2), train.MANIFEST["mean_full_mesh_f1_pct"])
+        self.assertEqual(round(mean["Overall_PSNR"], 2), 27.13)
+        self.assertEqual(round(mean["Time_s"]), 2431)
 
     def test_lossless_prior_read(self):
         bits = np.array([[[1000, 500, 65500, 1]]], dtype=np.uint16)
@@ -90,7 +156,10 @@ class PaperRelease(unittest.TestCase):
             with patch("continual_gs.closed_loop.worker.run_continual_worker") as worker:
                 train.main([*args, "--no-chrono-solar"])
                 inspect.signature(run_continual_worker).bind(**worker.call_args.kwargs)
-                self.assertEqual(worker.call_args.kwargs["gate_config"]["in_dim"], 8)
+                self.assertEqual(worker.call_args.kwargs["gate_mode"], "analytic")
+                for mode in ("mlp", "none"):
+                    train.main([*args, "--no-chrono-solar", "--gate", mode])
+                    self.assertEqual(worker.call_args.kwargs["gate_mode"], mode)
             out.mkdir()
             with patch.object(train.subprocess, "run") as launch, patch(
                 "continual_gs.closed_loop.chrono_solar_hooks.run_phase2_chrono_mm_consolidation",
@@ -100,6 +169,7 @@ class PaperRelease(unittest.TestCase):
                 inspect.signature(run_phase2_chrono_mm_consolidation).bind(**mm.call_args.kwargs)
                 self.assertEqual(mm.call_args.kwargs["pre_snap_dir"].name, "iteration_29997")
                 self.assertEqual(mm.call_args.kwargs["quota"]["phase2_base"], 7240)
+                self.assertEqual(mm.call_args.kwargs["max_sortie_frames"], 0)
 
     def test_evaluation_requires_inputs(self):
         with tempfile.TemporaryDirectory() as folder:

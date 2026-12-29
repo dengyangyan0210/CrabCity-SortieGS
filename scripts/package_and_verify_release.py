@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
-"""Dataset & Checkpoint Inspector, Archive Packager, and Integrity Verifier
-for the 6-scene `CrabCity` continual 3DGS benchmark.
-"""
+"""Inspect, package or verify shared CrabCity inputs and the archived MLP checkpoints."""
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
 import tarfile
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_PATH = REPO_ROOT / "configs/crabcity_benchmark_manifest.json"
 
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from release_files import CHECKPOINTS, scene_inputs, LOCAL_CKPT_SLUGS as LOCAL_SLUG_MAP, check_files, sha256_file
+from release_files import (
+    BENCHMARK, CHECKPOINTS, LOCAL_CKPT_SLUGS as LOCAL_SLUG_MAP, check_files, scene_inputs, sha256_file,
+)
 
 
 def check_tensor_dir(ckpt_dir: Path) -> tuple[bool, str]:
@@ -29,8 +27,7 @@ def check_tensor_dir(ckpt_dir: Path) -> tuple[bool, str]:
 
 
 def run_verify(dataset_root: Path, checkpoint_root: Path, scenes: list[str]) -> int:
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    by_name = {s["name"]: s for s in manifest["scenes"]}
+    by_name = {s["name"]: s for s in BENCHMARK["scenes"]}
     failures = 0
     for sc in scenes:
         spec = by_name[sc]
@@ -100,8 +97,7 @@ def make_tar(out_tar: Path, arc_items: list[tuple[Path, str]]) -> str:
 
 
 def run_package(local_ssd_root: Path, out_dir: Path, scenes: list[str], inputs_root: Path) -> int:
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    by_name = {s["name"]: s for s in manifest["scenes"]}
+    by_name = {s["name"]: s for s in BENCHMARK["scenes"]}
     checksums: list[str] = []
 
     for sc in scenes:

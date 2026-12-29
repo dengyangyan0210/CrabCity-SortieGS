@@ -1,19 +1,9 @@
 #!/usr/bin/env python3
-"""Closed-loop `CityGS-MVS + CLM-GS` lifecycle hooks for Unified Neural Stability-Plasticity
-Gate (`NSP-Net` / `PlasticityNet`).
-
-Integrates:
-  1. Stage-2 Volumetric Deficit Seed injection at `load_tensors` (`0` disk duplication);
-  2. Fast ~1.1s pose-only frustum scan on `BASE` cameras (`fully_fused_projection`, `0` image I/O)
-     initializing exact historical `BASE` visibility count & 2D pixel footprint `rad_b0`;
-  3. Dual-rasterizer (`RGB` + `CityGS-MVS` 5-ch geometry) `absgrad` accumulation;
-  4. Online `PlasticityNet` training & branch-free geometric Adam step modulation;
-  5. Quota-invariant `p_i`-modulated `GDAGS + LAS` delete-parent densification, followed by
-     post-densification `fp16` plasticity caching (`~50 MB`) and full buffer release.
-"""
+"""Closed-form plasticity, learned-gate and ungated controls for CLM updates."""
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -130,8 +120,20 @@ def nsp_grow_hooks(
     base_views: list[dict] | None = None,
     citygsmvs_rendering=None,
     save_net_dir: Path | None = None,
+    gate_mode: str = "analytic",
+    gate_seed: int | None = None,
 ):
-    """Unified Stage 1/2 Seeding + Stage 3 Neural Stability-Plasticity (`NSP-Net`) hooks."""
+    """Seed injection, online gate updates and cached geometry modulation."""
+    if gate_mode not in ("none", "analytic", "mlp"):
+        raise ValueError(f"Unknown NSP gate: {gate_mode}")
+    if gate_mode == "none":
+        # Keep the two-pool scores and fused Adam code path. p=1 alone
+        # would accelerate positions by 3.5x and covariance by 1.15x.
+        cfg = replace(cfg, gamma_geo_min=1., gamma_pos_max=1., gamma_cov_max=1.,
+                      eta_topo_max=1., protect_consolidated_split=False, protect_consolidated_prune=False)
+    elif gate_mode == "analytic" and cfg.tau_ent <= 0:
+        raise ValueError("The analytic gate requires positive tau_ent")
+    learned = gate_mode == "mlp"
     model_names = (
         "load_tensors",
         "training_setup",
@@ -163,6 +165,7 @@ def nsp_grow_hooks(
     state.setdefault("running_base_ab", 0.35 * float(cfg.grad_threshold))
     state.setdefault("gate_loss_ema", 0.0)
     state.setdefault("gate_train_steps", 0)
+    state.setdefault("gate_active_steps", 0)
 
     def active() -> bool:
         a = utils.get_args()
@@ -195,9 +198,27 @@ def nsp_grow_hooks(
             torch.where(cnt_b > 0, fb_val, torch.zeros_like(ab, dtype=torch.float32)),
         )
 
+    def _potentials(model, idx, eff_ab):
+        return compute_nsp_potentials(
+            model.nsp_is_hist[idx], model.nsp_op0[idx], model.nsp_cnt_u[idx],
+            model.nsp_rad_b[idx], model.nsp_rad_u[idx], model.nsp_ema_gu[idx],
+            model.nsp_ema_au[idx], eff_ab, grad_threshold=cfg.grad_threshold,
+            unconsolidated_prior=cfg.unconsolidated_prior,
+        )
+
+    @torch.no_grad()
     def _evaluate_all_p(model) -> torch.Tensor:
-        max_sc = model.get_scaling.max(dim=1).values
+        if gate_mode == "none":
+            return torch.ones_like(model.nsp_op0, dtype=torch.float32)
         eff_ab = _effective_ema_ab(model)
+        if gate_mode == "analytic":
+            out = torch.empty_like(eff_ab)
+            for start in range(0, len(out), 1_048_576):
+                idx = slice(start, start + 1_048_576)
+                omega_b, s_u = _potentials(model, idx, eff_ab[idx])
+                out[idx] = torch.sigmoid((s_u - cfg.lambda_stab * omega_b) / cfg.tau_ent)
+            return out
+        max_sc = model.get_scaling.max(dim=1).values
         return predict_plasticity_chunked(
             model.nsp_net,
             model.nsp_is_hist,
@@ -249,9 +270,17 @@ def nsp_grow_hooks(
                     "p90": round(float(qs[2].item()), 4),
                 }
 
+            gate_config = dict(cfg.__dict__)
+            if not learned:
+                for key in ("in_dim", "hidden_dim", "lr", "weight_decay", "train_sample_size"):
+                    gate_config.pop(key)
             diag = {
+                "gate_mode": gate_mode,
+                "gate_active_steps": int(state["gate_active_steps"]),
+                "gate_params": int(state["nsp_param_count"]),
+                "gate_config": gate_config,
                 "gate_train_steps": int(state["gate_train_steps"]),
-                "final_gate_loss_ema": round(float(state["gate_loss_ema"]), 6),
+                "final_gate_loss_ema": round(float(state["gate_loss_ema"]), 6) if learned else None,
                 "regimes": {
                     "1_pure_historical": _stat(pure_b_m),
                     "2a_covis_regular": _stat(covis_m),
@@ -260,9 +289,9 @@ def nsp_grow_hooks(
                 },
             }
             state["nsp_final_diagnostics"] = diag
-            print(f"[NSP-Net] Finalized plasticity cache & regime summary: {json.dumps(diag)}", flush=True)
+            print(f"[Plasticity] Finalized plasticity cache & regime summary: {json.dumps(diag)}", flush=True)
 
-            if save_net_dir is not None:
+            if learned and save_net_dir is not None:
                 save_net_dir.mkdir(parents=True, exist_ok=True)
                 torch.save(
                     {"state_dict": model.nsp_net.state_dict(), "config": cfg.__dict__, "diagnostics": diag},
@@ -330,15 +359,24 @@ def nsp_grow_hooks(
         model.nsp_loss_ema_t = torch.tensor(0.0, device=dev, dtype=torch.float32)
         model.nsp_cached_p = None
         model.nsp_live_p = torch.ones((n_tot,), device=dev, dtype=torch.float16)
-        if n_base > 0:
+        if n_base > 0 and gate_mode != "none":
             model.nsp_live_p[:n_base] = 0.35
         _reset_window_accums(model)
 
-        model.nsp_net = PlasticityNet(cfg).to(dev)
-        model.nsp_opt = torch.optim.AdamW(
-            model.nsp_net.parameters(), lr=float(cfg.lr), weight_decay=float(cfg.weight_decay)
-        )
-        n_params = sum(p.numel() for p in model.nsp_net.parameters())
+        n_params = 0
+        gate_rng = None
+        if learned:
+            # Explicit comparisons isolate MLP initialization and sampling
+            # from the reconstruction RNG. Legacy runs keep their RNG stream.
+            with torch.random.fork_rng(devices=[], enabled=gate_seed is not None):
+                if gate_seed is not None:
+                    torch.random.default_generator.manual_seed(gate_seed)
+                    gate_rng = torch.Generator(device=dev).manual_seed(gate_seed)
+                model.nsp_net = PlasticityNet(cfg).to(dev)
+            model.nsp_opt = torch.optim.AdamW(
+                model.nsp_net.parameters(), lr=float(cfg.lr), weight_decay=float(cfg.weight_decay)
+            )
+            n_params = sum(p.numel() for p in model.nsp_net.parameters())
         state["nsp_param_count"] = int(n_params)
 
         from clm_kernels import selective_adam_update
@@ -365,10 +403,11 @@ def nsp_grow_hooks(
                 _finalize_and_cache_plasticity(model)
 
             # 1. Zero-sync online variational update of `PlasticityNet` during active window
-            if is_act and getattr(model, "nsp_is_hist", None) is not None:
+            updating = is_act and getattr(model, "nsp_is_hist", None) is not None
+            if updating and learned:
                 n_cur = int(model._xyz.shape[0])
                 m_sample = min(max(int(cfg.train_sample_size) * 2, 8192), n_cur)
-                tr_idx = torch.randint(0, n_cur, (m_sample,), device=dev)
+                tr_idx = torch.randint(0, n_cur, (m_sample,), device=dev, generator=gate_rng)
                 with torch.no_grad():
                     obs_w = ((model.nsp_online_cnt_b[tr_idx] + model.nsp_cnt_u[tr_idx]) > 0).float()
                     max_sc_tr = model.get_scaling[tr_idx].max(dim=1).values
@@ -386,18 +425,7 @@ def nsp_grow_hooks(
                         max_sc_tr,
                         grad_threshold=cfg.grad_threshold,
                     )
-                    omega_b, s_u = compute_nsp_potentials(
-                        model.nsp_is_hist[tr_idx],
-                        model.nsp_op0[tr_idx],
-                        model.nsp_cnt_u[tr_idx],
-                        model.nsp_rad_b[tr_idx],
-                        model.nsp_rad_u[tr_idx],
-                        model.nsp_ema_gu[tr_idx],
-                        model.nsp_ema_au[tr_idx],
-                        eff_ab_tr,
-                        grad_threshold=cfg.grad_threshold,
-                        unconsolidated_prior=cfg.unconsolidated_prior,
-                    )
+                    omega_b, s_u = _potentials(model, tr_idx, eff_ab_tr)
 
                 model.nsp_opt.zero_grad(set_to_none=True)
                 logits_tr = model.nsp_net.forward_logits(z_tr)
@@ -411,7 +439,9 @@ def nsp_grow_hooks(
                         model.nsp_loss_ema_t.lerp_(g_loss.detach(), 0.05)
                 state["gate_train_steps"] += 1
 
-                if state["gate_train_steps"] == 1 or (state["gate_train_steps"] % 8 == 0):
+            if updating:
+                state["gate_active_steps"] += 1
+                if state["gate_active_steps"] == 1 or state["gate_active_steps"] % 8 == 0:
                     with torch.no_grad():
                         model.nsp_live_p = _evaluate_all_p(model).to(dtype=torch.float16).contiguous()
 
@@ -461,7 +491,7 @@ def nsp_grow_hooks(
         gpu_adam.step = gated_gpu_adam_step
         _assert_nsp_rows(model, n_tot, require_running=True)
         print(
-            f"[NSP-Net] Initialized {n_params:,}-param PlasticityNet on {n_tot:,} Gaussians "
+            f"[Plasticity] Initialized {gate_mode} gate ({n_params:,} params) on {n_tot:,} Gaussians "
             f"(base={n_base:,}, seeds={state.get('seeded_count', 0):,}, pose_scan={scan_sec:.2f}s, fused_cuda_adam=True)",
             flush=True,
         )
@@ -737,7 +767,7 @@ def nsp_grow_hooks(
                 "mean_p_pure_b": round(mean_p_pure_b, 4),
                 "mean_p_covis": round(mean_p_covis, 4),
                 "mean_p_seeds_new": round(mean_p_new, 4),
-                "gate_loss_ema": round(float(state["gate_loss_ema"]), 5),
+                "gate_loss_ema": round(float(state["gate_loss_ema"]), 5) if learned else None,
             }
             state["events"].append(ev)
             utils.get_log_file().write("NSP_GROW_DENSITY " + json.dumps(ev) + "\n")

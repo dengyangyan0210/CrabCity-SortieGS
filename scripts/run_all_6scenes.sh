@@ -5,18 +5,20 @@ CRABCITY_ROOT="${CRABCITY_ROOT:-./data/CrabCity}"
 CHECKPOINT_ROOT="${CHECKPOINT_ROOT:-./checkpoints}"
 OUTPUT_ROOT="${OUTPUT_ROOT:-./outputs}"
 GPU="${GPU:-0}"
+GATE="${GATE:-analytic}"
 
 SCENES=(Gymnasium OfficeBuilding Residentialbuilding campus park forest)
 
 for SCENE in "${SCENES[@]}"; do
     echo "============================================================"
-    echo "[ContinualGS] Running 30k Continual Update on ${SCENE} (GPU ${GPU})"
+    echo "[ContinualGS] Running 30k ${GATE} update on ${SCENE} (GPU ${GPU})"
     echo "============================================================"
     python scripts/train_continual_update.py \
         --scene "${SCENE}" \
         --dataset-root "${CRABCITY_ROOT}" \
         --initial-checkpoint "${CHECKPOINT_ROOT}/${SCENE}/initial_100k/iteration_99997" \
         --output-dir "${OUTPUT_ROOT}/${SCENE}_continual_30k" \
+        --gate "${GATE}" \
         --enable-chrono-solar \
         --total-budget 30000 \
         --gpu "${GPU}"
