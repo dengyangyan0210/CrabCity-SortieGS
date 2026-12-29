@@ -247,7 +247,7 @@ def release_card(kind):
         path = REPO_ROOT / "README.md"
         metadata = "library_name: pytorch\n"
     text = path.read_text(encoding="utf-8")
-    project = "https://github.com/dengyangyan0210/CrabCity-ContinualGS/blob/main/"
+    project = "https://github.com/dengyangyan0210/CrabCity-SortieGS/blob/main/"
     for prefix in ("configs/", "docs/", "continual_gs/", "third_party/", "LICENSE"):
         text = text.replace("](" + prefix, "](" + project + prefix)
     tags = "tags:\n  - 3d-gaussian-splatting\n  - continual-learning\n  - uav\n  - remote-sensing\n"

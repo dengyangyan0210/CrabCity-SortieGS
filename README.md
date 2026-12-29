@@ -1,6 +1,6 @@
-# CrabCity-ContinualGS: Large-Scale Continual 3D Gaussian Splatting for Multi-Sortie Aerial Mapping
+# CrabCity-SortieGS: Large-Scale Continual 3D Gaussian Splatting for Multi-Sortie Aerial Mapping
 
-[![GitHub Code](https://img.shields.io/badge/Code-GitHub-181717?logo=github)](https://github.com/dengyangyan0210/CrabCity-ContinualGS)
+[![GitHub Code](https://img.shields.io/badge/Code-GitHub-181717?logo=github)](https://github.com/dengyangyan0210/CrabCity-SortieGS)
 [![Dataset](https://img.shields.io/badge/Dataset-CrabCity_6_Scenes-FFD21E?logo=huggingface)](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS)
 [![Checkpoints](https://img.shields.io/badge/Checkpoints-BASE-007EC6?logo=huggingface)](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)

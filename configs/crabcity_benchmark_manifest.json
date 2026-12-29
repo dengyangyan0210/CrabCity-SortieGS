@@ -1,6 +1,6 @@
 {
-  "project": "CrabCity-ContinualGS",
-  "github_url": "https://github.com/dengyangyan0210/CrabCity-ContinualGS",
+  "project": "CrabCity-SortieGS",
+  "github_url": "https://github.com/dengyangyan0210/CrabCity-SortieGS",
   "huggingface_dataset_url": "https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS",
   "huggingface_checkpoints_url": "https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints",
   "coordinate_frame": {

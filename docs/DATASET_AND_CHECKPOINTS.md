@@ -14,9 +14,9 @@
 
 ## Access
 
-Request access on the [dataset page](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS) and the [checkpoint page](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints). Both requests require manual approval. The [training and evaluation guide](https://github.com/dengyangyan0210/CrabCity-ContinualGS#run-gymnasium) gives the commands.
+Request access on the [dataset page](https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS) and the [checkpoint page](https://huggingface.co/yangyan0210/CrabCity-ContinualGS-Checkpoints). Both requests require manual approval. The [training and evaluation guide](https://github.com/dengyangyan0210/CrabCity-SortieGS#run-gymnasium) gives the commands.
 
-The six scenes are `Gymnasium`, `OfficeBuilding`, `Residentialbuilding`, `campus`, `park` and `forest`. The [current benchmark manifest](https://github.com/dengyangyan0210/CrabCity-ContinualGS/blob/main/configs/crabcity_benchmark_manifest.json) covers the closed-form gate and Chrono-Solar. Across these scenes the mean overall PSNR is **27.13 dB**, mean full-scene mesh F1 is **46.18%** and mean update time is **2,431 s**. The Gymnasium closed-form run has **26,114,315 Gaussians** and **57.12% full-scene mesh F1**.
+The six scenes are `Gymnasium`, `OfficeBuilding`, `Residentialbuilding`, `campus`, `park` and `forest`. The [current benchmark manifest](https://github.com/dengyangyan0210/CrabCity-SortieGS/blob/main/configs/crabcity_benchmark_manifest.json) covers the closed-form gate and Chrono-Solar. Across these scenes the mean overall PSNR is **27.13 dB**, mean full-scene mesh F1 is **46.18%** and mean update time is **2,431 s**. The Gymnasium closed-form run has **26,114,315 Gaussians** and **57.12% full-scene mesh F1**.
 
 ## Scene layout
 
