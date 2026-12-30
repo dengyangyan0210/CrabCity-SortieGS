@@ -11,15 +11,6 @@
 
 **Checkpoints** · Start from the shared `initial_100k` weights to [train the closed-form update](#train-the-closed-form-update) locally. Access to the data and checkpoint repositories requires separate manual approval.
 
-<div align="center">
-  <a href="https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS">
-    <img src="https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/resolve/main/assets/CrabCity_Promo_poster.jpg" width="100%" alt="CrabCity Promotional Video">
-  </a>
-  <p>
-    <sub>🎬 <b><a href="https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS">Watch Auto-Playing Benchmark Overview on Hugging Face Dataset Homepage</a></b> (or <a href="https://huggingface.co/datasets/yangyan0210/CrabCity-ContinualGS/resolve/main/assets/CrabCity_Promo_1080p_web.mp4">open direct 1080p HD MP4 stream</a>).</sub>
-  </p>
-</div>
-
 ---
 
 ## How SortieGS updates a scene
